@@ -1,0 +1,13 @@
+[project]
+name = "search-engine"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "bm25s>=0.3.9",
+    "faiss-cpu>=1.14.3",
+    "fastapi[standard]>=0.139.0",
+    "pandas>=3.0.3",
+    "sentence-transformers>=5.6.0",
+]
