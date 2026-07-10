@@ -1,0 +1,162 @@
+# Stack Overflow Semantic Search Engine
+
+A hybrid search engine over 31K Stack Overflow questions combining BM25S keyword retrieval and SBERT semantic embeddings, fused via Reciprocal Rank Fusion (RRF). Exposes a FastAPI server with three retrieval modes and a Redis cache layer.
+
+---
+
+## Features
+
+- **Hybrid search** — combines BM25S keyword retrieval and SBERT semantic embeddings (384-dim) fused via RRF
+- **Three retrieval modes** — `keyword`, `semantic`, `hybrid`
+- **Redis caching** — exact query matching with normalisation (lowercase, punctuation stripping) for sub-millisecond repeated query responses
+- **Offline index pipeline** — BM25S, SBERT embeddings, and FAISS indexes built once and persisted to disk, decoupled from server startup
+- **FastAPI** — RESTful API with auto-generated docs at `/docs`
+
+---
+
+## Architecture
+
+```
+Query
+  ↓
+Normalise (lowercase, strip punctuation)
+  ↓
+Redis exact cache              (~1ms on hit)
+  ↓ miss
+Full search
+  ├── BM25S  keyword search
+  └── FAISS  semantic search
+       ↓
+      RRF fusion
+       ↓
+     Results                   (~50-100ms)
+```
+
+---
+
+## Tech Stack
+
+| Component | Tool |
+|---|---|
+| Semantic embeddings | `sentence-transformers` — `all-MiniLM-L6-v2` |
+| Keyword search | `bm25s` |
+| Vector index | `faiss-cpu` |
+| API server | `FastAPI` |
+| Caching | `Redis` via Docker Compose |
+| Data | Stack Overflow dataset (Kaggle) |
+
+---
+
+## Setup
+
+**1. Clone the repo**
+```bash
+git clone https://github.com/hib6498/so-semantic-search
+cd so-semantic-search
+```
+
+**2. Install dependencies**
+```bash
+uv sync --locked
+```
+
+**3. Build indexes** (run once — takes 5-10 mins for embeddings)
+```bash
+python build_indexes.py
+```
+
+**4. Start Redis**
+```bash
+docker compose up -d
+```
+
+**5. Start the server**
+```bash
+uv run fastapi dev
+```
+
+---
+
+## API Reference
+
+### `POST /search`
+
+```json
+{
+  "query": "how to reverse a list in python",
+  "top_k": 5,
+  "mode": "hybrid"
+}
+```
+
+**mode options:** `hybrid` · `semantic` · `keyword`
+
+**Response:**
+```json
+{
+  "query": "how to reverse a list in python",
+  "mode": "hybrid",
+  "cached": false,
+  "results": [
+    {
+      "title": "How do I reverse a list in Python?",
+      "tags": "python list",
+      "score": 0.030612,
+      "method": "hybrid"
+    }
+  ]
+}
+```
+
+### `GET /health`
+Returns server status, question count, vector count, and Redis status.
+
+### `DELETE /cache`
+Flushes all cached queries.
+
+---
+
+## How It Works
+
+**BM25S** indexes question text and retrieves results based on term frequency — fast and precise for exact keyword matches like function names, error messages, and language-specific syntax.
+
+**SBERT** encodes each question into a 384-dimensional vector capturing semantic meaning. Queries are embedded at runtime and compared against the index using cosine similarity — handles synonyms, paraphrasing, and conceptual queries that keyword search misses entirely.
+
+**RRF fusion** merges the two ranked lists without needing to normalise their scores — a document ranked highly by both methods rises to the top regardless of raw score magnitude.
+
+**Redis cache** normalises incoming queries before lookup so minor variations like punctuation and casing don't cause unnecessary cache misses. Cached results expire after 1 hour via TTL.
+
+---
+
+## Example Queries
+
+| Query | Expected top result |
+|---|---|
+| `how to reverse a list` | How do I reverse a list in Python? |
+| `NullPointerException java` | NullPointerException when accessing object |
+| `my loop never stops` | How to break out of an infinite loop |
+| `combine two tables sql` | SQL JOIN syntax explained |
+
+---
+
+## Requirements
+
+```
+fastapi
+uv
+sentence-transformers
+faiss-cpu
+bm25s
+redis
+pandas
+numpy
+```
+
+---
+
+## Future Work
+
+- Semantic cache layer — FAISS-indexed query embeddings for fuzzy cache hits on paraphrased queries
+- Distributed sharding across multiple FAISS nodes with coordinator fan-out
+- etcd-based service discovery for shard registry
+- Fine-tune SBERT on SO question-duplicate pairs for domain-specific embeddings
