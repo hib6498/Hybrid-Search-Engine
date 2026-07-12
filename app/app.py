@@ -8,14 +8,14 @@ from lib.rrf_fusion import rrf_fusion
 from fastapi import FastAPI, HTTPException
 from contextlib import asynccontextmanager
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s — %(message)s")
+logging.basicConfig(level=logging.WARN, format="%(asctime)s — %(message)s")
 log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("Server starting — loading indexes")
-    state.load()
+    await state.load()
     yield
     state.clear()
 
@@ -24,16 +24,16 @@ app = FastAPI(lifespan=lifespan)
 
 
 @app.post("/search", response_model=SearchResponse)
-def search(req: SearchRequest):
+async def search(req: SearchRequest):
     if req.mode not in ("hybrid", "semantic", "keyword"):
         raise HTTPException(
             status_code=400, detail="mode must be hybrid | semantic | keyword"
         )
 
-    log.info(f"Query: '{req.query}' | mode: {req.mode} | top_k: {req.top_k}")
+    # log.info(f"Query: '{req.query}' | mode: {req.mode} | top_k: {req.top_k}")
 
     key = cache_key(req.query, req.top_k, req.mode)
-    cached = get_cached(state.cache, key)
+    cached = await get_cached(state.cache, key)
 
     if cached:
         return SearchResponse(
@@ -65,9 +65,9 @@ def search(req: SearchRequest):
     serializable = [
         {k: v for k, v in r.items() if k in SearchResult.model_fields} for r in results
     ]
-    set_cached(state.cache, key, serializable)
+    await set_cached(state.cache, key, serializable)
 
-    log.info(f"Returning {len(results)} results")
+    # log.info(f"Returning {len(results)} results")
 
     return SearchResponse(
         query=req.query,
@@ -78,11 +78,11 @@ def search(req: SearchRequest):
 
 
 @app.get("/health")
-def health():
+async def health():
     cache_status = "unavailable"
     if state.cache:
         try:
-            state.cache.ping()
+            await state.cache.ping()
             cache_status = "ok"
         except:
             cache_status = "down"
@@ -96,15 +96,18 @@ def health():
 
 
 @app.delete("/cache")
-def clear_cache():
+async def clear_cache():
     cache = state.cache
     if cache is None:
         raise HTTPException(status_code=503, detail="Cache unavailable")
     try:
-        keys = cache.keys("search:*")
+        keys = await cache.keys("search:*")
         if keys:
-            cache.delete(*keys)
+            await cache.delete(*keys)
         log.info(f"Cleared {len(keys)} cached queries")
         return {"cleared": len(keys)}
     except redis.RedisError as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+# if __name__ == "__main__":
+#     uvicorn.run(app, host="localhost", port="8000")

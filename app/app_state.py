@@ -6,6 +6,7 @@ import bm25s
 import faiss
 from sentence_transformers import SentenceTransformer
 import redis
+from redis.asyncio import Redis
 
 from config.config import DATA_PATH, BM25_PATH, FAISS_PATH, SBERT_MODEL, REQUIRED_PATHS
 
@@ -17,9 +18,9 @@ class AppState:
     bm25: bm25s.BM25 = None
     faiss_index: faiss.Index = None
     model: SentenceTransformer = None
-    cache: redis.Redis | None = None
+    cache: Redis | None = None
 
-    def load(self):
+    async def load(self):
         # called on app startup
         if not all(os.path.exists(p) for p in REQUIRED_PATHS):
             raise RuntimeError("One or more indexes missing — run build_indexes.py first")
@@ -28,7 +29,7 @@ class AppState:
         self.bm25 = self._load_step("BM25 index", lambda: bm25s.BM25.load(BM25_PATH, mmap=True))
         self.faiss_index = self._load_step("FAISS index", lambda: faiss.read_index(FAISS_PATH))
         self.model = self._load_step(f"SBERT model ({SBERT_MODEL})", lambda: SentenceTransformer(SBERT_MODEL))
-        self.cache = self._load_cache()
+        self.cache = await self._load_cache()
 
         log.info("All indexes ready — accepting requests")
 
@@ -45,11 +46,11 @@ class AppState:
         return result
 
     @staticmethod
-    def _load_cache():
+    async def _load_cache():
         log.info("Connecting to Redis")
         try:
-            cache = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
-            cache.ping()
+            cache = Redis(host="localhost", port=6379, db=0, decode_responses=True)
+            await cache.ping()
             log.info("Redis connected")
             return cache
         except redis.ConnectionError:
