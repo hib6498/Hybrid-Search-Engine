@@ -8,7 +8,7 @@ A hybrid search engine over 31K Stack Overflow questions combining BM25S keyword
 
 - **Hybrid search** — combines BM25S keyword retrieval and SBERT semantic embeddings (384-dim) fused via RRF
 - **Three retrieval modes** — `keyword`, `semantic`, `hybrid`
-- **Redis caching** — exact query matching with normalisation (lowercase, punctuation stripping) for sub-millisecond repeated query responses
+- **Two-tier Redis caching** — exact query matching with normalisation (lowercase, punctuation stripping) plus a semantic cache layer (RedisVL vector index) for fuzzy hits on paraphrased queries
 - **Offline index pipeline** — BM25S, SBERT embeddings, and FAISS indexes built once and persisted to disk, decoupled from server startup
 - **FastAPI** — RESTful API with auto-generated docs at `/docs`
 
@@ -22,6 +22,8 @@ Query
 Normalise (lowercase, strip punctuation)
   ↓
 Redis exact cache              (~1ms on hit)
+  ↓ miss
+Semantic cache (SBERT + RedisVL)  (~5ms on hit)
   ↓ miss
 Full search
   ├── BM25S  keyword search
@@ -42,7 +44,7 @@ Full search
 | Keyword search | `bm25s` |
 | Vector index | `faiss-cpu` |
 | API server | `FastAPI` |
-| Caching | `Redis` via Docker Compose |
+| Caching | `Redis` + `redisvl` via Docker Compose |
 | Data | Stack Overflow dataset (Kaggle) |
 
 ---
@@ -97,6 +99,7 @@ uv run fastapi dev
   "query": "how to reverse a list in python",
   "mode": "hybrid",
   "cached": false,
+  "cache_type": null,
   "results": [
     {
       "title": "How do I reverse a list in Python?",
@@ -109,10 +112,10 @@ uv run fastapi dev
 ```
 
 ### `GET /health`
-Returns server status, question count, vector count, and Redis status.
+Returns server status, question count, vector count, and cache status (exact + semantic entry counts).
 
 ### `DELETE /cache`
-Flushes all cached queries.
+Flushes all exact and semantic cached queries.
 
 ---
 
@@ -124,7 +127,7 @@ Flushes all cached queries.
 
 **RRF fusion** merges the two ranked lists without needing to normalise their scores — a document ranked highly by both methods rises to the top regardless of raw score magnitude.
 
-**Redis cache** normalises incoming queries before lookup so minor variations like punctuation and casing don't cause unnecessary cache misses. Cached results expire after 1 hour via TTL.
+**Redis cache** uses a two-tier strategy. The exact tier normalises incoming queries before lookup so minor variations like punctuation and casing don't cause unnecessary cache misses; entries expire after 1 hour via TTL. The semantic tier embeds queries with SBERT and searches a RedisVL vector index — paraphrased queries above the similarity threshold return cached results without a full search.
 
 ---
 
@@ -148,6 +151,7 @@ sentence-transformers
 faiss-cpu
 bm25s
 redis
+redisvl
 pandas
 numpy
 ```
@@ -156,7 +160,6 @@ numpy
 
 ## Future Work
 
-- Semantic cache layer — FAISS-indexed query embeddings for fuzzy cache hits on paraphrased queries
 - Distributed sharding across multiple FAISS nodes with coordinator fan-out
 - etcd-based service discovery for shard registry
 - Fine-tune SBERT on SO question-duplicate pairs for domain-specific embeddings
