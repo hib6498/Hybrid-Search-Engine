@@ -19,3 +19,4 @@ class SearchResponse(BaseModel):
     mode: str
     results: list[SearchResult]
     cached: bool = False
+    cache_type: str | None = None

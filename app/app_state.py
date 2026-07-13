@@ -9,6 +9,7 @@ import redis
 from redis.asyncio import Redis
 
 from config.config import DATA_PATH, BM25_PATH, FAISS_PATH, SBERT_MODEL, REQUIRED_PATHS
+from lib.redis import CacheLayer
 
 log = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ class AppState:
     bm25: bm25s.BM25 = None
     faiss_index: faiss.Index = None
     model: SentenceTransformer = None
-    cache: Redis | None = None
+    cache: CacheLayer | None = None
 
     async def load(self):
         # called on app startup
@@ -45,14 +46,15 @@ class AppState:
         log.info(f"{label} loaded")
         return result
 
-    @staticmethod
-    async def _load_cache():
+    async def _load_cache(self):
         log.info("Connecting to Redis")
         try:
-            cache = Redis(host="localhost", port=6379, db=0, decode_responses=True)
-            await cache.ping()
-            log.info("Redis connected")
-            return cache
+            redis_client = Redis(host="localhost", port=6379, db=0, decode_responses=True)
+            await redis_client.ping()
+            layer = CacheLayer(redis_client, self.model)
+            await layer.init()
+            log.info("Cache layer ready")
+            return layer
         except redis.ConnectionError:
             log.warning("Redis unavailable — running without cache")
             return None

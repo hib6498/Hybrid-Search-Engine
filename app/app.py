@@ -1,14 +1,12 @@
 import logging
-import redis
 from models.search_models import SearchRequest, SearchResponse, SearchResult
-from lib.redis import cache_key, get_cached, set_cached
 from app_state import state
 from lib.search_index import search_keyword, search_semantic
 from lib.rrf_fusion import rrf_fusion
 from fastapi import FastAPI, HTTPException
 from contextlib import asynccontextmanager
 
-logging.basicConfig(level=logging.WARN, format="%(asctime)s — %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s — %(message)s")
 log = logging.getLogger(__name__)
 
 
@@ -30,17 +28,19 @@ async def search(req: SearchRequest):
             status_code=400, detail="mode must be hybrid | semantic | keyword"
         )
 
-    # log.info(f"Query: '{req.query}' | mode: {req.mode} | top_k: {req.top_k}")
+    cached_results, cache_type = None, None
+    if state.cache:
+        cached_results, cache_type = await state.cache.get(
+            req.query, req.top_k, req.mode
+        )
 
-    key = cache_key(req.query, req.top_k, req.mode)
-    cached = await get_cached(state.cache, key)
-
-    if cached:
+    if cached_results:
         return SearchResponse(
             query=req.query,
             mode=req.mode,
-            results=[SearchResult(**r) for r in cached],
+            results=[SearchResult(**r) for r in cached_results],
             cached=True,
+            cache_type=cache_type,
         )
 
     if req.mode == "semantic":
@@ -65,9 +65,8 @@ async def search(req: SearchRequest):
     serializable = [
         {k: v for k, v in r.items() if k in SearchResult.model_fields} for r in results
     ]
-    await set_cached(state.cache, key, serializable)
-
-    # log.info(f"Returning {len(results)} results")
+    if state.cache:
+        await state.cache.set(req.query, req.top_k, req.mode, serializable)
 
     return SearchResponse(
         query=req.query,
@@ -79,34 +78,31 @@ async def search(req: SearchRequest):
 
 @app.get("/health")
 async def health():
-    cache_status = "unavailable"
+    cache_info = {"status": "unavailable"}
     if state.cache:
         try:
-            await state.cache.ping()
-            cache_status = "ok"
-        except:
-            cache_status = "down"
+            await state.cache.redis.ping()
+            stats = await state.cache.stats()
+            cache_info = {"status": "ok", **stats}
+        except Exception:
+            cache_info = {"status": "down"}
 
     return {
         "status": "ok",
         "questions": state.df.shape[0],
         "vectors": state.faiss_index.ntotal,
-        "cache": cache_status,
+        "cache": cache_info,
     }
 
 
 @app.delete("/cache")
 async def clear_cache():
-    cache = state.cache
-    if cache is None:
+    if state.cache is None:
         raise HTTPException(status_code=503, detail="Cache unavailable")
     try:
-        keys = await cache.keys("search:*")
-        if keys:
-            await cache.delete(*keys)
-        log.info(f"Cleared {len(keys)} cached queries")
-        return {"cleared": len(keys)}
-    except redis.RedisError as e:
+        cleared = await state.cache.clear()
+        return {"cleared": cleared}
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 # if __name__ == "__main__":
