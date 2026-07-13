@@ -13,6 +13,7 @@ from lib.redis import CacheLayer
 
 log = logging.getLogger(__name__)
 
+
 @dataclass
 class AppState:
     df: pd.DataFrame = None
@@ -24,12 +25,22 @@ class AppState:
     async def load(self):
         # called on app startup
         if not all(os.path.exists(p) for p in REQUIRED_PATHS):
-            raise RuntimeError("One or more indexes missing — run build_indexes.py first")
+            raise RuntimeError(
+                "One or more indexes missing — run build_indexes.py first"
+            )
 
-        self.df = self._load_step("dataset", lambda: pd.read_csv(DATA_PATH).reset_index(drop=True))
-        self.bm25 = self._load_step("BM25 index", lambda: bm25s.BM25.load(BM25_PATH, mmap=True))
-        self.faiss_index = self._load_step("FAISS index", lambda: faiss.read_index(FAISS_PATH))
-        self.model = self._load_step(f"SBERT model ({SBERT_MODEL})", lambda: SentenceTransformer(SBERT_MODEL))
+        self.df = self._load_step(
+            "dataset", lambda: pd.read_csv(DATA_PATH).reset_index(drop=True)
+        )
+        self.bm25 = self._load_step(
+            "BM25 index", lambda: bm25s.BM25.load(BM25_PATH, mmap=True)
+        )
+        self.faiss_index = self._load_step(
+            "FAISS index", lambda: faiss.read_index(FAISS_PATH)
+        )
+        self.model = self._load_step(
+            f"SBERT model ({SBERT_MODEL})", lambda: SentenceTransformer(SBERT_MODEL)
+        )
         self.cache = await self._load_cache()
 
         log.info("All indexes ready — accepting requests")
@@ -49,7 +60,9 @@ class AppState:
     async def _load_cache(self):
         log.info("Connecting to Redis")
         try:
-            redis_client = Redis(host="localhost", port=6379, db=0, decode_responses=True)
+            redis_client = Redis(
+                host="localhost", port=6379, db=0, decode_responses=True
+            )
             await redis_client.ping()
             layer = CacheLayer(redis_client, self.model)
             await layer.init()

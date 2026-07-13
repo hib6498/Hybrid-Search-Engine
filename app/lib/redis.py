@@ -48,7 +48,7 @@ class CacheLayer:
         log.info("Checking index exists")
 
         exists = await self.index.exists()
-        
+
         if not exists:
             await self.index.create(overwrite=False)
             log.info("Semantic cache index created")
@@ -83,7 +83,7 @@ class CacheLayer:
     async def set_exact(self, query: str, top_k: int, mode: str, results: list):
         key = self.exact_key(query, top_k, mode)
         try:
-            await self.redis.set(key, json.dumps(results), ex=CACHE_TTL)
+            await self.redis.set(key, json.dumps(results), ex=CACHE_TTL, nx=True)
         except RedisError as e:
             log.warning(f"Redis exact write error — {e}")
 
