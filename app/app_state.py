@@ -5,7 +5,6 @@ import pandas as pd
 import bm25s
 import faiss
 from sentence_transformers import SentenceTransformer
-import redis
 from redis.asyncio import Redis
 
 from config.config import DATA_PATH, BM25_PATH, FAISS_PATH, SBERT_MODEL, REQUIRED_PATHS
@@ -61,15 +60,21 @@ class AppState:
         log.info("Connecting to Redis")
         try:
             redis_client = Redis(
-                host="localhost", port=6379, db=0, decode_responses=True
+                host=os.getenv("REDIS_HOST", "redis"),
+                port=int(os.getenv("REDIS_PORT", 6379)),
+                db=0,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=5
             )
             await redis_client.ping()
+            log.info("Redis connected")
             layer = CacheLayer(redis_client, self.model)
             await layer.init()
             log.info("Cache layer ready")
             return layer
-        except redis.ConnectionError:
-            log.warning("Redis unavailable — running without cache")
+        except Exception as e:
+            log.warning(f"Redis unavailable — {e} — running without cache")
             return None
 
 
