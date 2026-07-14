@@ -8,10 +8,10 @@ import bm25s
 logging.basicConfig(level=logging.INFO, format="%(asctime)s — %(message)s")
 log = logging.getLogger(__name__)
 
-DATA_PATH   = "data/so_cleaned.csv"
-EMB_PATH    = "output/so_embeddings.npy"
-BM25_PATH   = "output/so_bm25_index"
-FAISS_PATH  = "output/so_index_flat.faiss"
+DATA_PATH   = "app/data/so_cleaned.csv"
+EMB_PATH    = "app/output/so_embeddings.npy"
+BM25_PATH   = "app/output/so_bm25_index"
+FAISS_PATH  = "app/output/so_index_flat.faiss"
 SBERT_MODEL = "all-MiniLM-L6-v2"
 
 log.info("Loading dataset")
