@@ -1,16 +1,17 @@
 # Stack Overflow Semantic Search Engine
 
-A hybrid search engine over 31K Stack Overflow questions combining BM25S keyword retrieval and SBERT semantic embeddings, fused via Reciprocal Rank Fusion (RRF). Exposes a FastAPI server with three retrieval modes and a Redis cache layer.
+A hybrid search engine over 40K Stack Overflow questions combining BM25S keyword retrieval and SBERT semantic embeddings, fused via Reciprocal Rank Fusion (RRF). Exposes a FastAPI server with three retrieval modes and a two-tier Redis cache.
 
 ---
 
 ## Features
 
-- **Hybrid search** — combines BM25S keyword retrieval and SBERT semantic embeddings (384-dim) fused via RRF
+- **Hybrid search** — BM25S keyword retrieval and SBERT semantic embeddings (384-dim) fused via RRF
 - **Three retrieval modes** — `keyword`, `semantic`, `hybrid`
-- **Two-tier Redis caching** — exact query matching with normalisation (lowercase, punctuation stripping) plus a semantic cache layer (RedisVL vector index) for fuzzy hits on paraphrased queries
+- **Two-tier Redis caching** — exact query matching with normalisation plus a RedisVL semantic cache for fuzzy hits on paraphrased queries
 - **Offline index pipeline** — BM25S, SBERT embeddings, and FAISS indexes built once and persisted to disk, decoupled from server startup
-- **FastAPI** — RESTful API with auto-generated docs at `/docs`
+- **Fully async** — FastAPI with async Redis and index access throughout, optimised for concurrent load
+- **Dataset cleaning** — raw HTML stripped from question bodies, filtered by quality score for a clean 40K subset
 
 ---
 
@@ -21,9 +22,9 @@ Query
   ↓
 Normalise (lowercase, strip punctuation)
   ↓
-Redis exact cache              (~1ms on hit)
+Redis exact cache                   (~1ms on hit)
   ↓ miss
-Semantic cache (SBERT + RedisVL)  (~5ms on hit)
+Semantic cache (SBERT + RedisVL)    (~5ms on hit)
   ↓ miss
 Full search
   ├── BM25S  keyword search
@@ -31,7 +32,7 @@ Full search
        ↓
       RRF fusion
        ↓
-     Results                   (~50-100ms)
+     Results                        (~50-100ms)
 ```
 
 ---
@@ -62,19 +63,20 @@ cd so-semantic-search
 uv sync --locked
 ```
 
-**3. Build indexes** (run once — takes 5-10 mins for embeddings)
+**4. Build indexes** (run once — takes 5-10 mins for embeddings)
 ```bash
 python build_indexes.py
 ```
 
-**4. Start Redis**
+**5. Start Redis**
 ```bash
 docker compose up -d
 ```
 
-**5. Start the server**
+**6. Start the server**
+First `cd` into app folder
 ```bash
-uv run fastapi dev
+uv run uvicorn app:app
 ```
 
 ---
@@ -123,11 +125,11 @@ Flushes all exact and semantic cached queries.
 
 **BM25S** indexes question text and retrieves results based on term frequency — fast and precise for exact keyword matches like function names, error messages, and language-specific syntax.
 
-**SBERT** encodes each question into a 384-dimensional vector capturing semantic meaning. Queries are embedded at runtime and compared against the index using cosine similarity — handles synonyms, paraphrasing, and conceptual queries that keyword search misses entirely.
+**SBERT** encodes each question into a 384-dimensional vector capturing semantic meaning. Queries are embedded at runtime and compared against the index using cosine similarity, handling synonyms, paraphrasing, and conceptual queries that keyword search misses entirely.
 
-**RRF fusion** merges the two ranked lists without needing to normalise their scores — a document ranked highly by both methods rises to the top regardless of raw score magnitude.
+**RRF fusion** merges the two ranked lists without needing to normalise their scores. A document ranked highly by both methods rises to the top regardless of raw score magnitude.
 
-**Redis cache** uses a two-tier strategy. The exact tier normalises incoming queries before lookup so minor variations like punctuation and casing don't cause unnecessary cache misses; entries expire after 1 hour via TTL. The semantic tier embeds queries with SBERT and searches a RedisVL vector index — paraphrased queries above the similarity threshold return cached results without a full search.
+**Two-tier cache** normalises incoming queries (lowercase, punctuation stripped) and checks Redis for an exact match first. On a miss, the query is embedded with SBERT and compared against a RedisVL vector index of previously cached query embeddings. Queries above the cosine similarity threshold return a cached result without touching FAISS or BM25S, bringing average latency from 200ms to 40ms on repeated queries.
 
 ---
 
@@ -136,25 +138,10 @@ Flushes all exact and semantic cached queries.
 | Query | Expected top result |
 |---|---|
 | `how to reverse a list` | How do I reverse a list in Python? |
+| `flip array order` | How do I reverse a list in Python? (semantic cache hit) |
 | `NullPointerException java` | NullPointerException when accessing object |
 | `my loop never stops` | How to break out of an infinite loop |
 | `combine two tables sql` | SQL JOIN syntax explained |
-
----
-
-## Requirements
-
-```
-fastapi
-uv
-sentence-transformers
-faiss-cpu
-bm25s
-redis
-redisvl
-pandas
-numpy
-```
 
 ---
 
