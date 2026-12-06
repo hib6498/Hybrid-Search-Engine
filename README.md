@@ -10,7 +10,8 @@ A hybrid search engine over 40K Stack Overflow questions combining BM25S keyword
 - **Three retrieval modes** — `keyword`, `semantic`, `hybrid`
 - **Two-tier Redis caching** — exact query matching with normalisation plus a RedisVL semantic cache for fuzzy hits on paraphrased queries
 - **Offline index pipeline** — BM25S, SBERT embeddings, and FAISS indexes built once and persisted to disk, decoupled from server startup
-- **Fully async** — FastAPI with async Redis and index access throughout, optimised for concurrent load
+- **Non-blocking** — FastAPI with async Redis; CPU-bound search (SBERT, FAISS, BM25S) runs in worker threads so the event loop stays free
+- **Stampede protection** — a Redis lock lets one request per key compute on a cache miss while the rest back off with jitter
 - **Dataset cleaning** — raw HTML stripped from question bodies, filtered by quality score for a clean 40K subset
 
 ---
@@ -54,6 +55,8 @@ Full search  (worker threads, run concurrently)
 
 ## Setup
 
+Every command below is run from the repo root and goes through [`uv`](https://docs.astral.sh/uv/).
+
 **1. Clone the repo**
 ```bash
 git clone https://github.com/hib6498/so-semantic-search
@@ -65,20 +68,45 @@ cd so-semantic-search
 uv sync --locked
 ```
 
-**4. Build indexes** (run once — takes 5-10 mins for embeddings)
+**3. Build indexes** (run once — takes 5-10 mins for embeddings)
 ```bash
-python build_indexes.py
+uv run scripts/build_indexes.py
 ```
 
-**5. Start Redis**
+**4. Start Redis**
 ```bash
-docker compose up -d
+docker compose up -d redis
 ```
 
-**6. Start the server**
-First `cd` into app folder
+**5. Start the server**
 ```bash
-uv run uvicorn app:app
+REDIS_HOST=localhost uv run --directory app uvicorn app:app --host 0.0.0.0 --port 8000 --no-access-log
+```
+`REDIS_HOST` defaults to `redis` (the Docker Compose service name), so it must be set to `localhost` when the server runs outside Docker. Add `--workers 2` to run multiple workers (see *Process layout* below).
+
+**Or run everything in Docker**
+```bash
+docker compose up --build
+```
+
+---
+
+## Project Structure
+
+```
+app/
+  app.py             FastAPI routes
+  app_state.py       index / model / Redis loading and shutdown
+  config/config.py   paths, cache TTL, lock + circuit-breaker settings
+  lib/redis.py       two-tier cache, stampede lock, circuit breaker
+  lib/search_index.py  SBERT, FAISS and BM25S search
+  lib/rrf_fusion.py  reciprocal rank fusion
+  data/              dataset
+  output/            built indexes (git-ignored)
+scripts/
+  build_indexes.py   one-off index build
+  stampede_check.py  lock / breaker checks (no Redis needed)
+  throughput.py      Locust load tests
 ```
 
 ---
@@ -142,7 +170,69 @@ Flushes all exact and semantic cached queries.
 - **Semantic cache** — entries expire with `CACHE_TTL`, are keyed per (query, mode, top_k), and are only matched against entries with the same mode and top_k. The index is `semantic_cache_v2`; the legacy `semantic_cache` index and its documents are dropped on startup.
 - **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
 - **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 2 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
-- **Verify the lock** — `uv run python stampede_check.py` (no Redis needed).
+- **Verify it** — see [Scripts](#scripts) for the lock checks and load tests.
+
+---
+
+## Scripts
+
+All scripts live in `scripts/` and are run **from the repo root** with `uv run`.
+
+### `build_indexes.py`
+Builds the BM25S index, SBERT embeddings and FAISS index into `app/output/`. Run once, before the first server start.
+```bash
+uv run scripts/build_indexes.py
+```
+
+### `stampede_check.py`
+Checks the cache layer against an in-memory fake Redis — no Redis, GPU or dataset needed. It covers the single-flight lock (200 concurrent requests -> 1 compute), jittered backoff, owner-only lock release, fail-open on Redis errors or lock timeout, the circuit breaker, `SCAN`-based `clear()` and memoised stats.
+```bash
+uv run scripts/stampede_check.py
+```
+
+### `throughput.py`
+Locust load tests with three scenarios. Pick one by passing its class name, and run **one scenario per run**. The server must already be running.
+
+| Scenario | What it measures |
+|---|---|
+| `SteadyUser` | Warmed cache and a Zipf-skewed mix of real dataset titles (a hot head plus a long tail of misses, about 10% light paraphrases). Latency under realistic load. |
+| `ColdMissUser` | Cache cleared first, every query unseen. The cost of the miss path (SBERT + FAISS + BM25S). |
+| `StampedeUser` | Every `ROUND_SECONDS`, all users request the same brand-new key at the same instant. Verifies the lock: about 1 `computed` per round, the rest `coalesced`. |
+
+Headless runs (with CSV output):
+```bash
+# steady state
+uv run locust -f scripts/throughput.py SteadyUser --host http://localhost:8000 --headless -u 50 -r 10 -t 3m --csv steady
+
+# cold misses
+uv run locust -f scripts/throughput.py ColdMissUser --host http://localhost:8000 --headless -u 20 -r 5 -t 2m --csv cold
+
+# stampede (spawn all users at once)
+uv run locust -f scripts/throughput.py StampedeUser --host http://localhost:8000 --headless -u 200 -r 200 -t 1m --csv stampede
+```
+
+Or with the web UI (opens on http://localhost:8089):
+```bash
+uv run locust -f scripts/throughput.py SteadyUser --host http://localhost:8000
+```
+
+**Reading the results** — stats rows are split by cache outcome (`/search [exact]`, `[semantic]`, `[coalesced]`, `[computed]`), so p50/p95/p99 are reported per outcome rather than blended. When a run ends, the script prints the share of each outcome and, for `StampedeUser`, how many requests computed per round (ideal: 1). Non-200 responses, invalid JSON and empty results count as failures, so 503s from `--limit-concurrency` show up there.
+
+**Options** (environment variables, set before `uv run`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `USER_RPS` | `1` | Target requests per second per user (`SteadyUser`, `ColdMissUser`) |
+| `ZIPF_S` | `1.1` | Skew of the steady-state mix (higher = hotter hot set) |
+| `VARIANT_P` | `0.1` | Fraction of steady-state queries sent as light paraphrases |
+| `WARMUP` | `200` | Hot queries pre-loaded per mode before `SteadyUser` starts |
+| `CLEAR_CACHE` | `1` | `DELETE /cache` before the run (`0` to keep the cache) |
+| `ROUND_SECONDS` | `10` | Length of one stampede round |
+| `SEED` | `42` | Makes the query mix reproducible |
+
+Example: `USER_RPS=2 SEED=7 uv run locust -f scripts/throughput.py SteadyUser --host http://localhost:8000 --headless -u 50 -r 10 -t 3m`
+
+**For comparable numbers**, run Locust from a different machine than the server, keep the same `SEED` and hardware before and after a change, and compare the `--csv` files.
 
 ---
 
