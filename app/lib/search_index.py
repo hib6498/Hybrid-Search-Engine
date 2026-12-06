@@ -1,17 +1,38 @@
+import threading
+
+import numpy as np
 import pandas as pd
 from sentence_transformers import SentenceTransformer
 from faiss import Index
 import bm25s
 
+# HuggingFace fast tokenizers can raise "Already borrowed" when one model is
+# encoded from several threads at once. Search work now runs in worker threads
+# (asyncio.to_thread), so every encode goes through this lock. Torch itself still
+# uses multiple cores *inside* one encode call.
+_ENCODE_LOCK = threading.Lock()
+
+
+def embed_query(sbert: SentenceTransformer, query: str) -> np.ndarray:
+    """Return a normalised float32 1-D embedding. Safe to call from any thread."""
+    with _ENCODE_LOCK:
+        return sbert.encode(
+            query, normalize_embeddings=True, convert_to_numpy=True
+        ).astype("float32")
+
 
 def search_semantic(
-    sbert: SentenceTransformer, faiss: Index, df: pd.DataFrame, query: str, top_k: int
+    sbert: SentenceTransformer,
+    faiss: Index,
+    df: pd.DataFrame,
+    query: str,
+    top_k: int,
+    vec: np.ndarray | None = None,
 ):
-    vec = (
-        sbert.encode(query, normalize_embeddings=True, convert_to_numpy=True)
-        .astype("float32")
-        .reshape(1, -1)
-    )
+    # Reuse the embedding the cache layer already computed for this request.
+    if vec is None:
+        vec = embed_query(sbert, query)
+    vec = vec.reshape(1, -1)
 
     scores, indices = faiss.search(vec, top_k)
 

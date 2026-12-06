@@ -1,25 +1,53 @@
+import asyncio
+import hashlib
 import json
 import logging
+import random
 import re
+import time
+import uuid
+from typing import Awaitable, Callable
+
 import numpy as np
 from redis.asyncio import Redis
 from redis import RedisError
 from redisvl.index import AsyncSearchIndex
 from redisvl.query import VectorQuery
+from redisvl.query.filter import Num, Tag
 from redisvl.schema import IndexSchema
 from sentence_transformers import SentenceTransformer
-from config.config import CACHE_TTL, SEMANTIC_THRESHOLD, EMBEDDING_DIM
+
+from config.config import (
+    CACHE_TTL,
+    CB_COOLDOWN_S,
+    CB_FAILURE_THRESHOLD,
+    EMBEDDING_DIM,
+    LEGACY_SEMANTIC_INDEX_NAME,
+    LOCK_BACKOFF_BASE_S,
+    LOCK_BACKOFF_CAP_S,
+    LOCK_PREFIX,
+    LOCK_TTL_MS,
+    LOCK_WAIT_MAX_S,
+    SEMANTIC_INDEX_NAME,
+    SEMANTIC_PREFIX,
+    SEMANTIC_THRESHOLD,
+    STATS_CACHE_TTL_S,
+)
+from lib.search_index import embed_query
 
 log = logging.getLogger(__name__)
 
 SCHEMA = {
     "index": {
-        "name": "semantic_cache",
-        "prefix": "semcache",
+        "name": SEMANTIC_INDEX_NAME,
+        "prefix": SEMANTIC_PREFIX,
     },
     "fields": [
         {"name": "query", "type": "text"},
         {"name": "result", "type": "text"},
+        # Cached results depend on these, so the vector search filters on them.
+        {"name": "mode", "type": "tag"},
+        {"name": "top_k", "type": "numeric"},
         {
             "name": "embedding",
             "type": "vector",
@@ -33,27 +61,95 @@ SCHEMA = {
     ],
 }
 
+# Compare-and-delete: only the lock's owner may release it. Without this, a slow
+# holder whose lock already expired would delete the *next* holder's lock.
+_RELEASE_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
+
 
 class CacheLayer:
     def __init__(self, redis_client: Redis, model: SentenceTransformer):
         self.redis = redis_client
         self.model = model
         self.index = None
+        self._release_script = redis_client.register_script(_RELEASE_LUA)
+
+        # circuit breaker state (per worker process)
+        self._failures = 0
+        self._open_until = 0.0
+
+        # fire-and-forget tasks (semantic writes); strong refs so they aren't GC'd
+        self._bg: set[asyncio.Task] = set()
+
+        # /health stats memo
+        self._stats_memo: tuple[float, dict] | None = None
+
+    # ------------------------------------------------------------------ #
+    # Lifecycle                                                           #
+    # ------------------------------------------------------------------ #
 
     async def init(self):
         log.info("Initialising semantic cache index")
         schema = IndexSchema.from_dict(SCHEMA)
-        log.info("Initializing Async search index")
         self.index = AsyncSearchIndex(schema, redis_client=self.redis)
-        log.info("Checking index exists")
 
-        exists = await self.index.exists()
+        # The old index had no TTL, no mode/top_k fields and a different prefix.
+        # Drop it along with its documents so they don't linger forever.
+        try:
+            await self.redis.execute_command(
+                "FT.DROPINDEX", LEGACY_SEMANTIC_INDEX_NAME, "DD"
+            )
+            log.info("Dropped legacy semantic cache index")
+        except Exception:
+            pass  # not present — nothing to migrate
 
-        if not exists:
+        if not await self.index.exists():
             await self.index.create(overwrite=False)
             log.info("Semantic cache index created")
         else:
             log.info("Semantic cache index loaded from Redis")
+
+    async def close(self):
+        """Flush pending background writes and close the Redis pool."""
+        if self._bg:
+            await asyncio.wait(list(self._bg), timeout=2)
+        try:
+            closer = getattr(self.redis, "aclose", None) or self.redis.close
+            await closer()
+            await self.redis.connection_pool.disconnect()
+        except Exception as e:
+            log.warning(f"Redis close error — {e}")
+
+    # ------------------------------------------------------------------ #
+    # Circuit breaker                                                     #
+    # ------------------------------------------------------------------ #
+
+    def _redis_allowed(self) -> bool:
+        return time.monotonic() >= self._open_until
+
+    def _redis_ok(self):
+        self._failures = 0
+
+    def _redis_failed(self, err: Exception):
+        self._failures += 1
+        if self._failures >= CB_FAILURE_THRESHOLD:
+            self._open_until = time.monotonic() + CB_COOLDOWN_S
+            # After the cooldown a single failure re-opens the breaker.
+            self._failures = CB_FAILURE_THRESHOLD - 1
+            log.warning(f"Redis circuit open for {CB_COOLDOWN_S}s — last error: {err}")
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    # ------------------------------------------------------------------ #
+    # Keys + embedding                                                    #
+    # ------------------------------------------------------------------ #
 
     def normalise(self, query: str) -> str:
         query = query.lower().strip()
@@ -64,43 +160,73 @@ class CacheLayer:
     def exact_key(self, query: str, top_k: int, mode: str) -> str:
         return f"search:{mode}:{top_k}:{self.normalise(query)}"
 
-    def _embed(self, query: str) -> np.ndarray:
-        return self.model.encode(
-            query, normalize_embeddings=True, convert_to_numpy=True
-        ).astype("float32")
+    def lock_key(self, query: str, top_k: int, mode: str) -> str:
+        return f"{LOCK_PREFIX}:{self.exact_key(query, top_k, mode)}"
+
+    def semantic_key(self, query: str, top_k: int, mode: str) -> str:
+        # Stable per (query, mode, top_k): rewriting overwrites instead of piling up.
+        digest = hashlib.sha1(self.exact_key(query, top_k, mode).encode()).hexdigest()
+        return f"{SEMANTIC_PREFIX}:{digest}"
+
+    async def _embed_async(self, query: str) -> np.ndarray | None:
+        """Embed once per request, off the event loop."""
+        try:
+            return await asyncio.to_thread(embed_query, self.model, query)
+        except Exception as e:
+            log.warning(f"Embedding error — {e}")
+            return None
+
+    # ------------------------------------------------------------------ #
+    # Exact tier                                                          #
+    # ------------------------------------------------------------------ #
 
     async def get_exact(self, query: str, top_k: int, mode: str):
+        if not self._redis_allowed():
+            return None
         key = self.exact_key(query, top_k, mode)
         try:
             value = await self.redis.get(key)
+            self._redis_ok()
             if value:
                 log.info(f"Exact cache hit — {key}")
                 return json.loads(value)
         except RedisError as e:
+            self._redis_failed(e)
             log.warning(f"Redis exact read error — {e}")
+        except ValueError as e:
+            log.warning(f"Corrupt exact cache entry — {key} — {e}")
         return None
 
     async def set_exact(self, query: str, top_k: int, mode: str, results: list):
+        if not self._redis_allowed():
+            return
         key = self.exact_key(query, top_k, mode)
         try:
             await self.redis.set(key, json.dumps(results), ex=CACHE_TTL, nx=True)
+            self._redis_ok()
         except RedisError as e:
+            self._redis_failed(e)
             log.warning(f"Redis exact write error — {e}")
 
-    async def get_semantic(self, query: str):
-        if self.index is None:
+    # ------------------------------------------------------------------ #
+    # Semantic tier                                                       #
+    # ------------------------------------------------------------------ #
+
+    async def get_semantic(self, vec: np.ndarray, top_k: int, mode: str):
+        if self.index is None or not self._redis_allowed():
             return None
         try:
-            vec = self._embed(query)
-
             vector_query = VectorQuery(
                 vector=vec.tolist(),
                 vector_field_name="embedding",
                 return_fields=["query", "result", "vector_distance"],
                 num_results=1,
+                # Only reuse an entry produced by the same mode and top_k.
+                filter_expression=(Tag("mode") == mode) & (Num("top_k") == top_k),
             )
 
             results = await self.index.query(vector_query)
+            self._redis_ok()
 
             if not results:
                 return None
@@ -117,65 +243,206 @@ class CacheLayer:
                 return json.loads(top["result"])
 
         except Exception as e:
+            self._redis_failed(e)
             log.warning(f"Semantic cache read error — {e}")
         return None
 
-    async def set_semantic(self, query: str, results: list):
-        if self.index is None:
+    async def set_semantic(
+        self,
+        query: str,
+        top_k: int,
+        mode: str,
+        results: list,
+        vec: np.ndarray | None,
+    ):
+        if self.index is None or vec is None or not self._redis_allowed():
             return
         try:
-            vec = self._embed(query)
             await self.index.load(
                 [
                     {
                         "query": query,
                         "result": json.dumps(results),
+                        "mode": mode,
+                        "top_k": top_k,
                         "embedding": vec.tobytes(),
                     }
-                ]
+                ],
+                keys=[self.semantic_key(query, top_k, mode)],
+                ttl=CACHE_TTL,  # semantic entries now expire with the exact ones
             )
+            self._redis_ok()
             log.info(f"Semantic cache stored — '{query}'")
         except Exception as e:
+            self._redis_failed(e)
             log.warning(f"Semantic cache write error — {e}")
 
-    async def get(self, query: str, top_k: int, mode: str):
-        result = await self.get_exact(query, top_k, mode)
-        if result:
-            return result, "exact"
+    # ------------------------------------------------------------------ #
+    # Stampede guard: one request per key computes, everyone else waits   #
+    # ------------------------------------------------------------------ #
 
-        result = await self.get_semantic(query)
-        if result:
-            return result, "semantic"
+    @staticmethod
+    def _backoff_delay(attempt: int) -> float:
+        """Exponential backoff with 'equal jitter'.
 
-        return None, None
+        The ceiling doubles per attempt up to LOCK_BACKOFF_CAP_S. We sleep for
+        half the ceiling plus a random amount up to the other half, so waiters
+        spread out (jitter) but never spin at ~0s (which pure full-jitter can do).
+        """
+        ceiling = min(LOCK_BACKOFF_CAP_S, LOCK_BACKOFF_BASE_S * (2**attempt))
+        return ceiling / 2 + random.uniform(0, ceiling / 2)
 
-    async def set(self, query: str, top_k: int, mode: str, results: list):
-        await self.set_exact(query, top_k, mode, results)
-        await self.set_semantic(query, results)
+    async def _acquire_lock(self, lock_key: str, token: str) -> bool | None:
+        """True = acquired, False = held by someone else, None = Redis unusable."""
+        if not self._redis_allowed():
+            return None
+        try:
+            acquired = bool(
+                await self.redis.set(lock_key, token, nx=True, px=LOCK_TTL_MS)
+            )
+            self._redis_ok()
+            return acquired
+        except RedisError as e:
+            self._redis_failed(e)
+            log.warning(f"Redis lock acquire error — {e}")
+            return None
+
+    async def _release_lock(self, lock_key: str, token: str):
+        if not self._redis_allowed():
+            return  # the lock TTL will free it
+        try:
+            await self._release_script(keys=[lock_key], args=[token])
+            self._redis_ok()
+        except RedisError as e:
+            self._redis_failed(e)
+            log.warning(f"Redis lock release error — {e}")
+
+    async def get_or_compute(
+        self,
+        query: str,
+        top_k: int,
+        mode: str,
+        compute: Callable[[np.ndarray | None], Awaitable[list]],
+    ):
+        """Two-tier cache lookup with a single-flight guard on the miss path.
+
+        `compute(vec)` receives the query embedding (or None if the semantic
+        tier is unavailable) so the model is only run once per request.
+
+        Returns (results, cache_type): "exact" / "semantic" for a normal hit,
+        "coalesced" if we waited on another request's computation (or it
+        finished just before we took the lock), None if *this* request ran
+        `compute()` itself.
+
+        On a miss exactly one request (across all workers) wins
+        `SET lock:<key> <token> NX PX <ttl>` and computes. Losers poll the exact
+        cache with exponential backoff + jitter instead of hitting the search
+        backend. Redis trouble or a wait timeout fails open: the request just
+        computes by itself, so the guard can never take search down.
+        """
+        if not self._redis_allowed():  # circuit open — don't touch Redis at all
+            return await compute(None), None
+
+        cached = await self.get_exact(query, top_k, mode)
+        if cached is not None:
+            return cached, "exact"
+
+        vec = await self._embed_async(query) if self.index is not None else None
+        if vec is not None:
+            cached = await self.get_semantic(vec, top_k, mode)
+            if cached is not None:
+                return cached, "semantic"
+
+        lock_key = self.lock_key(query, top_k, mode)
+        token = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + LOCK_WAIT_MAX_S
+        attempt = 0
+
+        while True:
+            acquired = await self._acquire_lock(lock_key, token)
+
+            if acquired is None:  # Redis is unhealthy — don't block on it
+                return await compute(vec), None
+
+            if acquired:
+                try:
+                    # Double-check: the previous holder may have populated the
+                    # cache between our miss and us taking the lock.
+                    cached = await self.get_exact(query, top_k, mode)
+                    if cached is not None:
+                        return cached, "coalesced"
+
+                    results = await compute(vec)
+                    # Exact write happens under the lock so waiters can see it
+                    # the moment we release. The semantic write is off the
+                    # latency path.
+                    await self.set_exact(query, top_k, mode, results)
+                    self._spawn(self.set_semantic(query, top_k, mode, results, vec))
+                    return results, None
+                finally:
+                    await self._release_lock(lock_key, token)
+
+            # Someone else is computing this key — back off, then re-check.
+            await asyncio.sleep(self._backoff_delay(attempt))
+            attempt += 1
+
+            cached = await self.get_exact(query, top_k, mode)
+            if cached is not None:
+                return cached, "coalesced"
+
+            if loop.time() >= deadline:
+                log.warning(
+                    f"Lock wait exceeded {LOCK_WAIT_MAX_S}s — computing without lock — {lock_key}"
+                )
+                results = await compute(vec)
+                await self.set_exact(query, top_k, mode, results)
+                self._spawn(self.set_semantic(query, top_k, mode, results, vec))
+                return results, None
+
+    # ------------------------------------------------------------------ #
+    # Admin                                                               #
+    # ------------------------------------------------------------------ #
 
     async def clear(self):
         try:
-            exact_keys = await self.redis.keys("search:*")
-            if exact_keys:
-                await self.redis.delete(*exact_keys)
+            # SCAN + UNLINK instead of KEYS + DEL: KEYS is O(N) and blocks all of Redis.
+            cleared = 0
+            batch: list[str] = []
+            async for key in self.redis.scan_iter(match="search:*", count=500):
+                batch.append(key)
+                if len(batch) >= 500:
+                    await self.redis.unlink(*batch)
+                    cleared += len(batch)
+                    batch = []
+            if batch:
+                await self.redis.unlink(*batch)
+                cleared += len(batch)
 
             if self.index:
                 await self.index.delete(drop=True)
                 await self.index.create(overwrite=True)
 
-            log.info(
-                f"Cache cleared — {len(exact_keys)} exact keys, semantic index reset"
-            )
-            return len(exact_keys)
+            self._stats_memo = None
+            log.info(f"Cache cleared — {cleared} exact keys, semantic index reset")
+            return cleared
         except Exception as e:
             log.warning(f"Cache clear error — {e}")
             return 0
 
     async def stats(self):
+        # /health is polled constantly; counting keys is O(N), so memoise it.
+        now = time.monotonic()
+        if self._stats_memo and now - self._stats_memo[0] < STATS_CACHE_TTL_S:
+            return self._stats_memo[1]
         try:
-            exact_count = len(await self.redis.keys("search:*"))
+            exact_count = 0
+            async for _ in self.redis.scan_iter(match="search:*", count=1000):
+                exact_count += 1
             info = await self.index.info() if self.index else {}
             sem_count = info.get("num_docs", 0)
-            return {"exact_cached": exact_count, "semantic_cached": sem_count}
+            value = {"exact_cached": exact_count, "semantic_cached": sem_count}
+            self._stats_memo = (now, value)
+            return value
         except Exception:
             return {"exact_cached": 0, "semantic_cached": 0}

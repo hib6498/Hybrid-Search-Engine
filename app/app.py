@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from models.search_models import SearchRequest, SearchResponse, SearchResult
 from app_state import state
@@ -15,7 +16,7 @@ async def lifespan(app: FastAPI):
     log.info("Server starting — loading indexes")
     await state.load()
     yield
-    state.clear()
+    await state.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -28,51 +29,55 @@ async def search(req: SearchRequest):
             status_code=400, detail="mode must be hybrid | semantic | keyword"
         )
 
-    cached_results, cache_type = None, None
+    async def compute(vec) -> list[dict]:
+        # SBERT / FAISS / BM25 are synchronous and CPU-bound. Run them in worker
+        # threads so the event loop stays free for other requests (cache hits,
+        # lock polling, /health). `vec` is the embedding the cache layer already
+        # computed for this request (None => search_semantic embeds it itself).
+        def semantic():
+            return asyncio.to_thread(
+                search_semantic,
+                state.model,
+                state.faiss_index,
+                state.df,
+                req.query,
+                req.top_k,
+                vec,
+            )
+
+        def keyword():
+            return asyncio.to_thread(
+                search_keyword, state.bm25, state.df, req.query, req.top_k
+            )
+
+        if req.mode == "semantic":
+            results = await semantic()
+        elif req.mode == "keyword":
+            results = await keyword()
+        else:
+            # The two retrievers are independent — run them concurrently.
+            sem_results, kw_results = await asyncio.gather(semantic(), keyword())
+            results = rrf_fusion([sem_results, kw_results], req.top_k)
+
+        return [
+            {k: v for k, v in r.items() if k in SearchResult.model_fields}
+            for r in results
+        ]
+
     if state.cache:
-        cached_results, cache_type = await state.cache.get(
-            req.query, req.top_k, req.mode
+        # Cache hit, or single-flight: one request computes, the rest wait on it.
+        results, cache_type = await state.cache.get_or_compute(
+            req.query, req.top_k, req.mode, compute
         )
-
-    if cached_results:
-        return SearchResponse(
-            query=req.query,
-            mode=req.mode,
-            results=[SearchResult(**r) for r in cached_results],
-            cached=True,
-            cache_type=cache_type,
-        )
-
-    if req.mode == "semantic":
-        results = search_semantic(
-            state.model, state.faiss_index, state.df, req.query, req.top_k
-        )
-
-    elif req.mode == "keyword":
-        results = search_keyword(state.bm25, state.df, req.query, req.top_k)
-
     else:
-        results = rrf_fusion(
-            [
-                search_semantic(
-                    state.model, state.faiss_index, state.df, req.query, req.top_k
-                ),
-                search_keyword(state.bm25, state.df, req.query, req.top_k),
-            ],
-            req.top_k,
-        )
-
-    serializable = [
-        {k: v for k, v in r.items() if k in SearchResult.model_fields} for r in results
-    ]
-    if state.cache:
-        await state.cache.set(req.query, req.top_k, req.mode, serializable)
+        results, cache_type = await compute(None), None
 
     return SearchResponse(
         query=req.query,
         mode=req.mode,
-        results=[SearchResult(**r) for r in serializable],
-        cached=False,
+        results=[SearchResult(**r) for r in results],
+        cached=cache_type is not None,
+        cache_type=cache_type,
     )
 
 
