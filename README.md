@@ -24,9 +24,11 @@ Normalise (lowercase, strip punctuation)
   ↓
 Redis exact cache                   (~1ms on hit)
   ↓ miss
-Semantic cache (SBERT + RedisVL)    (~5ms on hit)
+Semantic cache (SBERT + RedisVL)    (~5ms on hit, same mode + top_k only)
   ↓ miss
-Full search
+Redis lock  (one request per key computes, the rest back off with jitter)
+  ↓ winner
+Full search  (worker threads, run concurrently)
   ├── BM25S  keyword search
   └── FAISS  semantic search
        ↓
@@ -130,6 +132,17 @@ Flushes all exact and semantic cached queries.
 **RRF fusion** merges the two ranked lists without needing to normalise their scores. A document ranked highly by both methods rises to the top regardless of raw score magnitude.
 
 **Two-tier cache** normalises incoming queries (lowercase, punctuation stripped) and checks Redis for an exact match first. On a miss, the query is embedded with SBERT and compared against a RedisVL vector index of previously cached query embeddings. Queries above the cosine similarity threshold return a cached result without touching FAISS or BM25S, bringing average latency from 200ms to 40ms on repeated queries.
+
+---
+
+## Concurrency & Caching Notes
+
+- **Stampede guard** — on a cache miss, one request per key takes `SET lock:<key> <token> NX PX 10000` and runs the search; the others poll the exact cache with exponential backoff + jitter instead of hitting FAISS/BM25. The lock is released with a compare-and-delete Lua script. Redis errors or a wait timeout fall back to computing locally. Responses that waited report `cache_type: "coalesced"`.
+- **Event loop stays free** — SBERT, FAISS and BM25 calls run via `asyncio.to_thread`; hybrid mode runs both retrievers concurrently. The query is embedded once per request and reused by the semantic cache and FAISS. Encoding is serialised by a lock because HF tokenizers are not thread-safe.
+- **Semantic cache** — entries expire with `CACHE_TTL`, are keyed per (query, mode, top_k), and are only matched against entries with the same mode and top_k. The index is `semantic_cache_v2`; the legacy `semantic_cache` index and its documents are dropped on startup.
+- **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
+- **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 2 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
+- **Verify the lock** — `uv run python stampede_check.py` (no Redis needed).
 
 ---
 
