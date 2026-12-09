@@ -15,7 +15,6 @@ from redisvl.index import AsyncSearchIndex
 from redisvl.query import VectorQuery
 from redisvl.query.filter import Num, Tag
 from redisvl.schema import IndexSchema
-from sentence_transformers import SentenceTransformer
 
 from config.config import (
     CACHE_TTL,
@@ -32,8 +31,10 @@ from config.config import (
     SEMANTIC_PREFIX,
     SEMANTIC_THRESHOLD,
     STATS_CACHE_TTL_S,
+    KEYWORD_SEMANTIC_CACHE,
 )
-from lib.search_index import embed_query
+from lib.batch_encoder import BatchedEncoder
+from lib.stage_timer import StageTimer
 
 log = logging.getLogger(__name__)
 
@@ -72,9 +73,15 @@ return 0
 
 
 class CacheLayer:
-    def __init__(self, redis_client: Redis, model: SentenceTransformer):
+    def __init__(
+        self,
+        redis_client: Redis,
+        encoder: BatchedEncoder,
+        timer: StageTimer | None = None,
+    ):
         self.redis = redis_client
-        self.model = model
+        self.encoder = encoder
+        self.timer = timer or StageTimer(enabled=False)
         self.index = None
         self._release_script = redis_client.register_script(_RELEASE_LUA)
 
@@ -169,9 +176,9 @@ class CacheLayer:
         return f"{SEMANTIC_PREFIX}:{digest}"
 
     async def _embed_async(self, query: str) -> np.ndarray | None:
-        """Embed once per request, off the event loop."""
+        """Embed once per request; the encoder batches concurrent requests."""
         try:
-            return await asyncio.to_thread(embed_query, self.model, query)
+            return await self.encoder.encode(query)
         except Exception as e:
             log.warning(f"Embedding error — {e}")
             return None
@@ -317,6 +324,11 @@ class CacheLayer:
             self._redis_failed(e)
             log.warning(f"Redis lock release error — {e}")
 
+    async def _set_semantic_timed(self, *args):
+        # The semantic write runs in the background, so time it where it runs.
+        with self.timer.measure("cache.semantic_write"):
+            await self.set_semantic(*args)
+
     async def get_or_compute(
         self,
         query: str,
@@ -343,13 +355,22 @@ class CacheLayer:
         if not self._redis_allowed():  # circuit open — don't touch Redis at all
             return await compute(None), None
 
-        cached = await self.get_exact(query, top_k, mode)
+        with self.timer.measure("cache.exact_lookup"):
+            cached = await self.get_exact(query, top_k, mode)
         if cached is not None:
             return cached, "exact"
 
-        vec = await self._embed_async(query) if self.index is not None else None
+        # Keyword mode can skip the embedding (and the semantic tier) entirely.
+        use_vec = self.index is not None and (
+            mode != "keyword" or KEYWORD_SEMANTIC_CACHE
+        )
+        vec = None
+        if use_vec:
+            with self.timer.measure("cache.embed"):
+                vec = await self._embed_async(query)
         if vec is not None:
-            cached = await self.get_semantic(vec, top_k, mode)
+            with self.timer.measure("cache.semantic_lookup"):
+                cached = await self.get_semantic(vec, top_k, mode)
             if cached is not None:
                 return cached, "semantic"
 
@@ -360,7 +381,8 @@ class CacheLayer:
         attempt = 0
 
         while True:
-            acquired = await self._acquire_lock(lock_key, token)
+            with self.timer.measure("cache.lock_acquire"):
+                acquired = await self._acquire_lock(lock_key, token)
 
             if acquired is None:  # Redis is unhealthy — don't block on it
                 return await compute(vec), None
@@ -369,25 +391,32 @@ class CacheLayer:
                 try:
                     # Double-check: the previous holder may have populated the
                     # cache between our miss and us taking the lock.
-                    cached = await self.get_exact(query, top_k, mode)
+                    with self.timer.measure("cache.exact_recheck"):
+                        cached = await self.get_exact(query, top_k, mode)
                     if cached is not None:
                         return cached, "coalesced"
 
-                    results = await compute(vec)
+                    with self.timer.measure("cache.compute"):
+                        results = await compute(vec)
                     # Exact write happens under the lock so waiters can see it
                     # the moment we release. The semantic write is off the
                     # latency path.
-                    await self.set_exact(query, top_k, mode, results)
-                    self._spawn(self.set_semantic(query, top_k, mode, results, vec))
+                    with self.timer.measure("cache.exact_write"):
+                        await self.set_exact(query, top_k, mode, results)
+                    self._spawn(
+                        self._set_semantic_timed(query, top_k, mode, results, vec)
+                    )
                     return results, None
                 finally:
-                    await self._release_lock(lock_key, token)
+                    with self.timer.measure("cache.lock_release"):
+                        await self._release_lock(lock_key, token)
 
             # Someone else is computing this key — back off, then re-check.
             await asyncio.sleep(self._backoff_delay(attempt))
             attempt += 1
 
-            cached = await self.get_exact(query, top_k, mode)
+            with self.timer.measure("cache.waiter_poll"):
+                cached = await self.get_exact(query, top_k, mode)
             if cached is not None:
                 return cached, "coalesced"
 
@@ -397,7 +426,7 @@ class CacheLayer:
                 )
                 results = await compute(vec)
                 await self.set_exact(query, top_k, mode, results)
-                self._spawn(self.set_semantic(query, top_k, mode, results, vec))
+                self._spawn(self._set_semantic_timed(query, top_k, mode, results, vec))
                 return results, None
 
     # ------------------------------------------------------------------ #
