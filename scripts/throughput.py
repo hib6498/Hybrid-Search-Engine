@@ -134,8 +134,18 @@ _cold_iter = itertools.cycle(COLD_POOL)  # gevent is cooperative: next() is safe
 COUNTS: Counter = Counter()  # cache outcome -> count
 ROUNDS: dict[int, Counter] = defaultdict(Counter)  # stampede round -> outcomes
 
+_user_ids = itertools.count()
 
 class SearchMixin:
+    def _start_user(self):
+        # A per-user counter (not id(self), which differs between runs) keeps
+        # the query and mode sequence reproducible for a given SEED.
+        self.rng = random.Random(f"{SEED}-{next(_user_ids)}")
+        # Users start together and run at a fixed rate, so without an offset
+        # their requests arrive in lockstep bursts. A random initial delay
+        # spreads the arrivals evenly across each period.
+        gevent.sleep(self.rng.random() / USER_RPS)
+
     def _search(self, query: str, mode: str = "hybrid", top_k: int = TOP_K):
         with self.client.post(
             "/search",
@@ -176,7 +186,7 @@ class SteadyUser(SearchMixin, HttpUser):
     wait_time = constant_throughput(USER_RPS)
 
     def on_start(self):
-        self.rng = random.Random(f"{SEED}-{id(self)}")
+        self._start_user()
 
     @task(49)
     def search(self):
@@ -199,7 +209,7 @@ class ColdMissUser(SearchMixin, HttpUser):
     wait_time = constant_throughput(USER_RPS)
 
     def on_start(self):
-        self.rng = random.Random(f"{SEED}-{id(self)}")
+        self._start_user()
 
     @task
     def cold(self):

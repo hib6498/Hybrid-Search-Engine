@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import asyncio
 from dataclasses import dataclass, field
 import pandas as pd
 import bm25s
@@ -82,6 +83,11 @@ class AppState:
 
         _configure_threads()
         _configure_interpreter()
+
+        # The OpenMP thread count is a per-thread setting, so the value set on
+        # this thread may not apply to the pool threads that run the searches.
+        pool_threads = await asyncio.to_thread(faiss.omp_get_max_threads)
+        log.info(f"FAISS OpenMP threads seen from a worker thread — {pool_threads}")
 
         self.df = self._load_step(
             "dataset", lambda: pd.read_csv(DATA_PATH).reset_index(drop=True)
