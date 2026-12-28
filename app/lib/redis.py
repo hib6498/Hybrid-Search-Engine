@@ -195,7 +195,7 @@ class CacheLayer:
             value = await self.redis.get(key)
             self._redis_ok()
             if value:
-                log.info(f"Exact cache hit — {key}")
+                log.debug(f"Exact cache hit — {key}")
                 return json.loads(value)
         except RedisError as e:
             self._redis_failed(e)
@@ -243,10 +243,10 @@ class CacheLayer:
             distance = float(top.get("vector_distance", 1.0))
             similarity = 1.0 - distance
 
-            log.info(f"Semantic cache nearest similarity — {similarity:.4f}")
+            log.debug(f"Semantic cache nearest similarity — {similarity:.4f}")
 
             if similarity >= SEMANTIC_THRESHOLD:
-                log.info(f"Semantic cache hit — '{top['query']}' sim={similarity:.4f}")
+                log.debug(f"Semantic cache hit — '{top['query']}' sim={similarity:.4f}")
                 return json.loads(top["result"])
 
         except Exception as e:
@@ -279,7 +279,7 @@ class CacheLayer:
                 ttl=CACHE_TTL,  # semantic entries now expire with the exact ones
             )
             self._redis_ok()
-            log.info(f"Semantic cache stored — '{query}'")
+            log.debug(f"Semantic cache stored — '{query}'")
         except Exception as e:
             self._redis_failed(e)
             log.warning(f"Semantic cache write error — {e}")
