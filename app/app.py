@@ -3,7 +3,7 @@ import logging
 import time
 from models.search_models import SearchRequest, SearchResponse, SearchResult
 from app_state import state
-from lib.search_index import build_semantic_results, search_keyword, search_semantic
+from lib.search_index import search_keyword, search_semantic
 from lib.rrf_fusion import rrf_fusion
 from lib.stage_timer import RequestTimingMiddleware
 from fastapi import FastAPI, HTTPException
@@ -21,13 +21,11 @@ async def lifespan(app: FastAPI):
     await state.aclose()
 
 
-def run_in_thread(stage: str, fn, *args):
-    """Run `fn` on a worker thread and record how long it waited for a thread
-    ("<stage>.queue_wait") and how long it ran once started ("<stage>.run").
+async def run_search(stage: str, fn, *args):
+    """Run a synchronous search on a worker thread so the event loop stays free.
 
-    The wall-clock time around the await also includes the event loop resuming
-    the coroutine. Comparing the three tells a saturated thread pool, slow
-    execution inside the thread, and event-loop delay apart.
+    "<stage>.queue_wait" is the time before the job started and "<stage>.run"
+    the time it ran, which tells a saturated pool apart from slow execution.
     """
     submitted = time.perf_counter()
 
@@ -39,7 +37,7 @@ def run_in_thread(stage: str, fn, *args):
         finally:
             state.timer.record(f"{stage}.run", (time.perf_counter() - started) * 1000)
 
-    return asyncio.to_thread(runner)
+    return await asyncio.to_thread(runner)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -48,7 +46,6 @@ app.add_middleware(RequestTimingMiddleware, timer=state.timer)
 
 @app.post("/search", response_model=SearchResponse)
 async def search(req: SearchRequest):
-    handler_started = time.perf_counter()
     if req.mode not in ("hybrid", "semantic", "keyword"):
         raise HTTPException(
             status_code=400, detail="mode must be hybrid | semantic | keyword"
@@ -67,24 +64,18 @@ async def search(req: SearchRequest):
 
         async def semantic():
             with state.timer.measure("search.faiss"):
-                if state.searcher is not None:
-                    # Optional path: concurrent searches share one FAISS call.
-                    scores, indices = await state.searcher.search(vec, req.top_k)
-                    return build_semantic_results(state.df, scores, indices)
-                return await run_in_thread(
+                return await run_search(
                     "search.faiss",
                     search_semantic,
-                    state.model,
                     state.faiss_index,
                     state.df,
-                    req.query,
                     req.top_k,
                     vec,
                 )
 
         async def keyword():
             with state.timer.measure("search.bm25"):
-                return await run_in_thread(
+                return await run_search(
                     "search.bm25",
                     search_keyword,
                     state.bm25,
@@ -116,15 +107,13 @@ async def search(req: SearchRequest):
     else:
         results, cache_type = await compute(None), None
 
-    response = SearchResponse(
+    return SearchResponse(
         query=req.query,
         mode=req.mode,
         results=[SearchResult(**r) for r in results],
         cached=cache_type is not None,
         cache_type=cache_type,
     )
-    state.timer.record("request.handler", (time.perf_counter() - handler_started) * 1000)
-    return response
 
 
 @app.get("/health")
@@ -146,17 +135,12 @@ async def health():
             **state.encoder.stats(),
         }
 
-    faiss_info = {"status": "unbatched"}
-    if state.searcher:
-        faiss_info = {"status": "ok", **state.searcher.stats()}
-
     return {
         "status": "ok",
         "questions": state.df.shape[0],
         "vectors": state.faiss_index.ntotal,
         "cache": cache_info,
         "encoder": encoder_info,
-        "faiss_search": faiss_info,
         "stages": state.timer.snapshot(),
     }
 

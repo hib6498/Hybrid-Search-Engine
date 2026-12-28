@@ -217,12 +217,18 @@ def bench_search_parts(queries, vecs, repeats_queries):
     def rows_only(i):
         for rank, idx in enumerate(idx_lists[i]):
             row = df.iloc[int(idx)]
-            _ = {"id": int(idx), "title": row["Title"], "tags": str(row["Tags"]), "rank": rank}
+            _ = {
+                "id": int(idx),
+                "title": row["Title"],
+                "tags": str(row["Tags"]),
+                "rank": rank,
+            }
 
     results["df_iloc_rows_only"] = timed(rows_only)
     results["search_semantic_full(vec given)"] = timed(
-        lambda i: search_semantic(None, faiss_index, df, qs[i], TOP_K, vs[i])
+        lambda i: search_semantic(faiss_index, df, TOP_K, vs[i])
     )
+
     results["search_keyword_full"] = timed(
         lambda i: search_keyword(bm25, df, qs[i], TOP_K)
     )
@@ -234,8 +240,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", default="baseline")
     ap.add_argument("--model", default="all-MiniLM-L6-v2")
-    ap.add_argument("--device", default=os.getenv("DEVICE", "cpu"), choices=["cpu", "cuda", "auto"])
-    ap.add_argument("--fp16", action="store_true", default=os.getenv("USE_FP16", "false").lower() in ("1", "true", "yes"))
+    ap.add_argument(
+        "--device", default=os.getenv("DEVICE", "cpu"), choices=["cpu", "cuda", "auto"]
+    )
+    ap.add_argument(
+        "--fp16",
+        action="store_true",
+        default=os.getenv("USE_FP16", "false").lower() in ("1", "true", "yes"),
+    )
     ap.add_argument("--n-queries", type=int, default=300)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--calls-per-thread", type=int, default=30)
@@ -262,7 +274,9 @@ def main():
     )
 
     print("Benchmarking batches...")
-    report["encode_batches"] = bench_batches(encode, queries, [1, 8, 32, 64], repeats=10)
+    report["encode_batches"] = bench_batches(
+        encode, queries, [1, 8, 32, 64], repeats=10
+    )
     print_table(
         "Encode, batched",
         report["encode_batches"],

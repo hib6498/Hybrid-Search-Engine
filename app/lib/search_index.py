@@ -7,9 +7,9 @@ from faiss import Index
 import bm25s
 
 # HuggingFace fast tokenizers can raise "Already borrowed" when one model is
-# encoded from several threads at once. In the app, all encoding now happens on
-# the BatchedEncoder's single thread, so this lock is uncontended there; it stays
-# as a safety net for scripts and any direct caller of embed_query().
+# encoded from several threads at once. In the app, all encoding happens on the
+# BatchedEncoder's single thread, so this lock is uncontended there; it keeps
+# any other caller from hitting that error.
 _ENCODE_LOCK = threading.Lock()
 
 
@@ -29,31 +29,8 @@ def encode_batch(sbert: SentenceTransformer, texts: list[str]) -> np.ndarray:
         ).astype("float32")
 
 
-def embed_query(sbert: SentenceTransformer, query: str) -> np.ndarray:
-    """Return a normalised float32 1-D embedding. Safe to call from any thread."""
-    with _ENCODE_LOCK:
-        return sbert.encode(
-            query,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        ).astype("float32")
-
-
-def search_semantic(
-    sbert: SentenceTransformer,
-    faiss: Index,
-    df: pd.DataFrame,
-    query: str,
-    top_k: int,
-    vec: np.ndarray | None = None,
-):
-    # Reuse the embedding the cache layer already computed for this request.
-    if vec is None:
-        vec = embed_query(sbert, query)
-    vec = vec.reshape(1, -1)
-
-    scores, indices = faiss.search(vec, top_k)
+def search_semantic(index: Index, df: pd.DataFrame, top_k: int, vec: np.ndarray):
+    scores, indices = index.search(vec.reshape(1, -1), top_k)
     return build_semantic_results(df, scores[0], indices[0])
 
 

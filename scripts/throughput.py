@@ -98,7 +98,9 @@ def load_titles() -> list[str]:
 TITLES = load_titles()
 _n = len(TITLES)
 ZIPF_POOL = TITLES[: max(1, _n // 4)]  # steady-state mix (+ warmup)
-COLD_POOL = TITLES[_n // 4 : max(_n // 4 + 1, 3 * _n // 4)]  # each used once
+# The whole title list gives a cold-only run the most distinct queries; the
+# default slice keeps this pool apart from the steady-state and stampede pools.
+COLD_POOL = TITLES if os.getenv("COLD_POOL_ALL") == "1" else TITLES[_n // 4 : max(_n // 4 + 1, 3 * _n // 4)]
 STAMPEDE_POOL = TITLES[3 * _n // 4 :] or TITLES  # one key per round
 
 # Zipf weights: rank 1 is the hottest. Cumulative form for fast weighted picks.

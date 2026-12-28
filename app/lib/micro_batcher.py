@@ -4,8 +4,7 @@ Callers `await batcher.submit(item)` and get their own result back. A single
 background task groups items that arrive close together and runs
 `process_fn(list_of_items)` ONCE for the whole group, on one dedicated thread.
 
-Used for query embeddings (BatchedEncoder) and for FAISS searches
-(BatchedFaissSearch): both are much cheaper per item when done in bulk.
+Used for query embeddings (BatchedEncoder), which are much cheaper per item when done in bulk.
 
 Behaviour:
 * A batch closes at `max_batch_size` items or `max_wait_ms` after its first
