@@ -12,6 +12,23 @@ wheels/
 output/
 .redis
 .env
+.env.*
+
+# Load-test output
+ab_results
+sweep_results/
+*.log
+*.html
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
 
 #reports
 *.csv
