@@ -1,7 +1,7 @@
 """Checks the cache layer's concurrency behaviour without needing a running Redis.
 
 Run from the repo root:
-    uv run python stampede_check.py
+    uv run python scripts/stampede_check.py
 
 Covers: single-flight lock, backoff/jitter, owner-only release, fail-open paths,
 the Redis circuit breaker, SCAN-based clear(), and the memoised stats.
@@ -90,7 +90,7 @@ class FakeRedis:
 
 
 def make_layer(redis):
-    return CacheLayer(redis, model=None)  # index=None -> semantic tier is skipped
+    return CacheLayer(redis, encoder=None)  # index=None -> semantic tier is skipped
 
 
 def counting_compute():
