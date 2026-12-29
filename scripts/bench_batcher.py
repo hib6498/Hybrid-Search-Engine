@@ -1,7 +1,7 @@
 """Benchmark the BatchedEncoder under concurrency, no Redis needed.
 
 Compare with the 'encode under concurrency, single global lock' table that
-bench_inference.py produced in Phase 0.
+bench_inference.py prints.
 
 Run from the project root (settings come from .env: DEVICE, USE_FP16, BATCH_*):
 
@@ -15,7 +15,6 @@ import argparse
 import asyncio
 import json
 import os
-import statistics
 import sys
 import time
 

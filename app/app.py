@@ -52,9 +52,9 @@ async def search(req: SearchRequest):
         )
 
     async def compute(vec) -> list[dict]:
-        # SBERT / FAISS / BM25 are synchronous and CPU-bound. Run them in worker
-        # threads so the event loop stays free for other requests (cache hits,
-        # lock polling, /health). `vec` is the embedding the cache layer already
+        # FAISS and BM25 are synchronous and CPU-bound. Run them in worker threads
+        # so the event loop stays free for other requests (cache hits, lock
+        # polling, /health). `vec` is the embedding the cache layer already
         # computed for this request. If there isn't one (cache off / Redis down),
         # get it from the batched encoder here, so encoding never runs inside the
         # search worker threads.
@@ -155,6 +155,3 @@ async def clear_cache():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-
-# if __name__ == "__main__":
-#     uvicorn.run(app, host="localhost", port="8000")

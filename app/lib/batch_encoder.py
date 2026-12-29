@@ -3,7 +3,7 @@
 `await encoder.encode(text)` -> normalised float32 1-D vector.
 
 * Concurrent requests are grouped by a MicroBatcher and encoded in one model
-  call on one thread (replaces the old global encode lock).
+  call on one thread, so the model is never used from two threads at once.
 * An optional LRU (QUERY_VEC_CACHE_SIZE) remembers recent query -> vector. The
   Redis exact-cache key includes mode and top_k, but the embedding does not, so
   the same text asked in another mode / top_k (or after a cache TTL expiry)
@@ -66,7 +66,7 @@ class BatchedEncoder:
 
     def stats(self) -> dict:
         out = self._batcher.stats()
-        # keep the field names from the previous version
+        # /health reports the batcher's per-batch time as the encode time
         out["avg_encode_ms"] = out.pop("avg_process_ms")
         if self._cache_size:
             total = self._hits + self._misses

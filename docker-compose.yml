@@ -17,7 +17,7 @@ services:
   search_engine:
     build:
       context: "./"
-    # Entrypoint (uvicorn flags) now lives only in the Dockerfile.
+    # The uvicorn flags are set only in the Dockerfile's ENTRYPOINT.
     environment:
       REDIS_HOST: redis
       WEB_CONCURRENCY: "2"

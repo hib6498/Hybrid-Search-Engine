@@ -104,8 +104,9 @@ class CacheLayer:
         schema = IndexSchema.from_dict(SCHEMA)
         self.index = AsyncSearchIndex(schema, redis_client=self.redis)
 
-        # The old index had no TTL, no mode/top_k fields and a different prefix.
-        # Drop it along with its documents so they don't linger forever.
+        # Entries under the legacy index name lack the TTL, mode and top_k fields this
+        # schema relies on, so the legacy index is dropped together with its
+        # documents (they would otherwise linger forever) instead of being migrated.
         try:
             await self.redis.execute_command(
                 "FT.DROPINDEX", LEGACY_SEMANTIC_INDEX_NAME, "DD"
@@ -276,7 +277,7 @@ class CacheLayer:
                     }
                 ],
                 keys=[self.semantic_key(query, top_k, mode)],
-                ttl=CACHE_TTL,  # semantic entries now expire with the exact ones
+                ttl=CACHE_TTL,  # semantic entries expire together with the exact ones
             )
             self._redis_ok()
             log.debug(f"Semantic cache stored — '{query}'")

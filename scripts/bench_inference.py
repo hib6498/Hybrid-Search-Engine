@@ -6,8 +6,8 @@ search sections; the encoder sections work without them):
     uv run python scripts/bench_inference.py --label torch-cpu
     uv run python scripts/bench_inference.py --label torch-gpu-fp16 --device cuda --fp16
 
-Results are printed as tables and saved to bench_results/<label>.json so later
-phases can be compared with the same script.
+Results are printed as tables and saved to bench_results/<label>.json so runs
+can be compared with the same script.
 """
 
 import argparse
@@ -87,7 +87,7 @@ def build_model(args):
     model = SentenceTransformer(args.model, device=device)
     if args.fp16:
         if device != "cuda":
-            print("note: --fp16 ignored on CPU (use int8 via ONNX in Phase 1)")
+            print("note: --fp16 only applies on a CUDA device and is ignored on CPU")
         else:
             model.half()
 
