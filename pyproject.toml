@@ -16,3 +16,7 @@ dependencies = [
     "sentence-transformers>=5.6.0",
     "uvicorn[standard]>=0.50.2",
 ]
+
+[tool.pyright]
+# The scripts add app/ to sys.path at run time; this lets the editor resolve the same imports.
+extraPaths = ["app"]
