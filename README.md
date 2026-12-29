@@ -1,6 +1,6 @@
 # Stack Overflow Semantic Search Engine
 
-A hybrid search engine over 40K Stack Overflow questions combining BM25S keyword retrieval and SBERT semantic embeddings, fused via Reciprocal Rank Fusion (RRF). Exposes a FastAPI server with three retrieval modes and a two-tier Redis cache.
+A hybrid search engine over 45K Stack Overflow questions combining BM25S keyword retrieval and SBERT semantic embeddings, fused via Reciprocal Rank Fusion (RRF). Exposes a FastAPI server with three retrieval modes and a two-tier Redis cache.
 
 ---
 
@@ -10,9 +10,9 @@ A hybrid search engine over 40K Stack Overflow questions combining BM25S keyword
 - **Three retrieval modes** — `keyword`, `semantic`, `hybrid`
 - **Two-tier Redis caching** — exact query matching with normalisation plus a RedisVL semantic cache for fuzzy hits on paraphrased queries
 - **Offline index pipeline** — BM25S, SBERT embeddings, and FAISS indexes built once and persisted to disk, decoupled from server startup
-- **Non-blocking** — FastAPI with async Redis; CPU-bound search (SBERT, FAISS, BM25S) runs in worker threads so the event loop stays free
+- **Non-blocking** — FastAPI with async Redis; FAISS and BM25S searches run in worker threads and query embedding runs on a dedicated micro-batched encoder thread (GPU optional), so the event loop stays free
 - **Stampede protection** — a Redis lock lets one request per key compute on a cache miss while the rest back off with jitter
-- **Dataset cleaning** — raw HTML stripped from question bodies, filtered by quality score for a clean 40K subset
+- **Dataset cleaning** — raw HTML stripped from question bodies, filtered by quality score for a clean 45K subset
 
 ---
 
@@ -23,9 +23,9 @@ Query
   ↓
 Normalise (lowercase, strip punctuation)
   ↓
-Redis exact cache                   (~1ms on hit)
+Redis exact cache
   ↓ miss
-Semantic cache (SBERT + RedisVL)    (~5ms on hit, same mode + top_k only)
+Semantic cache (SBERT + RedisVL)    (same mode + top_k only)
   ↓ miss
 Redis lock  (one request per key computes, the rest back off with jitter)
   ↓ winner
@@ -35,7 +35,7 @@ Full search  (worker threads, run concurrently)
        ↓
       RRF fusion
        ↓
-     Results                        (~50-100ms)
+     Results
 ```
 
 ---
@@ -59,8 +59,8 @@ Every command below is run from the repo root and goes through [`uv`](https://do
 
 **1. Clone the repo**
 ```bash
-git clone https://github.com/hib6498/so-semantic-search
-cd so-semantic-search
+git clone https://github.com/hib6498/Hybrid-Search-Engine
+cd Hybrid-Search-Engine
 ```
 
 **2. Install dependencies**
@@ -82,7 +82,7 @@ docker compose up -d redis
 ```bash
 REDIS_HOST=localhost uv run --directory app uvicorn app:app --host 0.0.0.0 --port 8000 --no-access-log
 ```
-`REDIS_HOST` defaults to `redis` (the Docker Compose service name), so it must be set to `localhost` when the server runs outside Docker. Add `--workers 2` to run multiple workers (see *Process layout* below).
+`REDIS_HOST` defaults to `redis` (the Docker Compose service name), so it must be set to `localhost` when the server runs outside Docker. Other settings (device, batching, cache switches) are read from a git-ignored `.env`; copy `env.example` to start. Add `--workers 2` to run multiple workers (see *Process layout* below).
 
 **Or run everything in Docker**
 ```bash
@@ -99,14 +99,24 @@ app/
   app_state.py       index / model / Redis loading and shutdown
   config/config.py   paths, cache TTL, lock + circuit-breaker settings
   lib/redis.py       two-tier cache, stampede lock, circuit breaker
-  lib/search_index.py  SBERT, FAISS and BM25S search
+  lib/search_index.py  FAISS and BM25S search, batched SBERT encoding
+  lib/batch_encoder.py  micro-batched query embeddings + query-vector cache
+  lib/micro_batcher.py  generic async micro-batcher
+  lib/stage_timer.py    per-stage timings and the request-timing middleware
   lib/rrf_fusion.py  reciprocal rank fusion
+  models/            request / response schemas
   data/              dataset
   output/            built indexes (git-ignored)
+env.example          template for the git-ignored .env
 scripts/
   build_indexes.py   one-off index build
   stampede_check.py  lock / breaker checks (no Redis needed)
-  throughput.py      Locust load tests
+  throughput.py      Locust load tests (steady, cold-miss, stampede)
+  closed_loop.py     fixed-concurrency Locust scenarios
+  sweep.py           concurrency sweep: throughput and latency per level
+  ab_runs.py         alternate two server configurations over repeats
+  bench_inference.py encoder / search micro-benchmarks
+  bench_batcher.py   micro-batcher benchmark
 ```
 
 ---
@@ -159,14 +169,14 @@ Flushes all exact and semantic cached queries.
 
 **RRF fusion** merges the two ranked lists without needing to normalise their scores. A document ranked highly by both methods rises to the top regardless of raw score magnitude.
 
-**Two-tier cache** normalises incoming queries (lowercase, punctuation stripped) and checks Redis for an exact match first. On a miss, the query is embedded with SBERT and compared against a RedisVL vector index of previously cached query embeddings. Queries above the cosine similarity threshold return a cached result without touching FAISS or BM25S, bringing average latency from 200ms to 40ms on repeated queries.
+**Two-tier cache** normalises incoming queries (lowercase, punctuation stripped) and checks Redis for an exact match first. On a miss, the query is embedded with SBERT and compared against a RedisVL vector index of previously cached query embeddings. Queries above the cosine similarity threshold return a cached result without touching FAISS or BM25S. Keyword-mode requests skip the semantic tier by default (`KEYWORD_SEMANTIC_CACHE=false`), so they do not embed the query at all.
 
 ---
 
 ## Concurrency & Caching Notes
 
 - **Stampede guard** — on a cache miss, one request per key takes `SET lock:<key> <token> NX PX 10000` and runs the search; the others poll the exact cache with exponential backoff + jitter instead of hitting FAISS/BM25. The lock is released with a compare-and-delete Lua script. Redis errors or a wait timeout fall back to computing locally. Responses that waited report `cache_type: "coalesced"`.
-- **Event loop stays free** — SBERT, FAISS and BM25 calls run via `asyncio.to_thread`; hybrid mode runs both retrievers concurrently. The query is embedded once per request and reused by the semantic cache and FAISS. Encoding is serialised by a lock because HF tokenizers are not thread-safe.
+- **Event loop stays free** — FAISS and BM25 calls run via `asyncio.to_thread`; hybrid mode runs both retrievers concurrently. Query embedding goes through a micro-batcher: concurrent requests are grouped into one model call on a single dedicated thread, so a burst is encoded together and the model is never used from two threads at once (HF tokenizers are not thread-safe). The query is embedded once per request and reused by the semantic cache and FAISS.
 - **Semantic cache** — entries expire with `CACHE_TTL`, are keyed per (query, mode, top_k), and are only matched against entries with the same mode and top_k. The index is `semantic_cache_v2`; the legacy `semantic_cache` index and its documents are dropped on startup.
 - **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
 - **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 2 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
@@ -189,6 +199,23 @@ Checks the cache layer against an in-memory fake Redis — no Redis, GPU or data
 ```bash
 uv run scripts/stampede_check.py
 ```
+
+### `sweep.py` and `closed_loop.py`
+Fixed-concurrency throughput test. Each Locust user is one always-busy connection (it sends its next request as soon as the previous answer arrives), and `sweep.py` repeats the test at several connection counts, each against a fresh server, to show where adding connections stops adding throughput. Redis must be running; the script starts and stops the server itself.
+```bash
+uv run python scripts/sweep.py --scenario cold --concurrency 1 2 4 8 16 32 64 --duration 45
+uv run python scripts/sweep.py --scenario mixed
+```
+`--scenario cold` sends only unseen queries (miss path); `mixed` uses a skewed mix on a warmed cache. Pass `--env KEY=VALUE ...` to set server settings for a sweep. Results are written to `sweep_results/`.
+
+### `ab_runs.py`
+Compares two server configurations by alternating them over several repeats (fresh server each run) and printing the median of each. For example:
+```bash
+uv run python scripts/ab_runs.py --a KEYWORD_SEMANTIC_CACHE=true --b KEYWORD_SEMANTIC_CACHE=false --repeats 3
+```
+
+### `bench_inference.py` and `bench_batcher.py`
+Encoder and search micro-benchmarks that need no running server; results are saved to `bench_results/`.
 
 ### `throughput.py`
 Locust load tests with three scenarios. Pick one by passing its class name, and run **one scenario per run**. The server must already be running.
