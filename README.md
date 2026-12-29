@@ -184,6 +184,69 @@ Flushes all exact and semantic cached queries.
 
 ---
 
+## Performance
+
+Measured on one laptop (RTX 4050 Laptop GPU with 6 GB, 12 logical cores, 15 GB RAM) with 45,000 questions, `all-MiniLM-L6-v2`, one uvicorn worker, GPU fp16 inference and Redis in Docker. The load generator ran on the same machine as the server, so compare rows within a table rather than across machines. Each result says how it was measured.
+
+### Encoder and search, in isolation
+
+From `scripts/bench_inference.py`, with no server involved:
+
+| | CPU (4 threads) | GPU fp16 |
+|---|---|---|
+| One query | 4.1 ms | 2.6 ms |
+| Batch of 32 | 463 queries/s | 3,695 queries/s |
+| Batch of 64 | 596 queries/s | 4,823 queries/s |
+
+A FAISS flat search takes about 3.4 ms per query, BM25S about 0.7 ms and building the result rows about 0.1 ms, so a cache miss needs roughly 8 ms of compute on its own. The latency measured under load below also includes batching, thread hand-offs and Redis round trips.
+
+### Cache misses under load
+
+20 users, every request a query the cache has never seen, 100 seconds per run, a fresh server per run, configurations alternated, 3 runs each. Every run had 1,970 requests and 0 failures. Requests arrived in synchronized bursts (the encoder's average batch was 7.5 to 9.5 at 20 requests/s), which is harsher than 20 steady requests per second.
+
+| Keyword mode | Mean latency | Median | p95 | p99 | Queries embedded |
+|---|---|---|---|---|---|
+| Uses the semantic cache | 96.0 to 98.9 ms | 100 to 110 ms | 130 to 140 ms | 150 to 190 ms | 1,970 |
+| Skips it (default) | 87.5 to 89.5 ms | 97 to 100 ms | 140 ms | 150 to 180 ms | 1,593 |
+
+Ranges are the minimum and maximum of the three runs. Keyword results come from term matching, so they do not need the query vector; skipping the semantic tier for keyword mode cut embedding work by 19% and mean latency by about 9% (median of the three runs: 98.4 to 89.5 ms). Median and tail latency did not change.
+
+### Steady load on a warmed cache
+
+20 users at about 18 requests/s for 120 seconds, a skewed query mix with some paraphrases, one run, 2,131 search requests and 0 failures:
+
+| Answered by | Requests | Median | p95 | p99 |
+|---|---|---|---|---|
+| Exact cache | 1,459 (68.5%) | 12 ms | 20 ms | 25 ms |
+| Semantic cache | 117 (5.5%) | 28 ms | 53 ms | 58 ms |
+| Computed | 555 (26.0%) | 53 ms | 77 ms | 88 ms |
+
+The in-process query-vector cache answered 37% of embedding lookups in this run (472 of 1,277): the same text arrives again in another mode or `top_k`, so the model is skipped.
+
+### What did not help
+
+These were tried and are not in the code. Except where noted they are single runs, so read them as a direction, not a precise figure.
+
+- **Batched FAISS search.** About 5x cheaper per query in isolation (3.4 ms to about 0.7 ms in batches of four or more), but it made the app's p95 worse: 230 to 540 ms on GPU and 200 to 640 ms on CPU in the cold-miss test.
+- **Searching inline on the event loop** instead of in worker threads. Median latency roughly doubled (150 to 300 ms), because the work of a burst ran one request after another and held up Redis replies.
+- **Python's thread switch interval and OpenMP thread count.** The differences were 5 to 16% between single runs, within the roughly 18% spread seen between identical configurations before runs were repeated, so no effect is claimed.
+- **The GPU at light load.** With 20 users the GPU run was not faster than the CPU run (median 180 vs 150 ms, single runs). The GPU's advantage is batched encoding throughput, shown in the first table.
+
+### Limits of these numbers
+
+One machine, with the client on the same host and a single server worker. The cold-miss table was measured under bursty arrivals; the Locust scripts now stagger users by default, so a re-run will not be directly comparable. There are no multi-worker or fixed-concurrency throughput results in this section yet.
+
+### Reproduce
+
+```bash
+uv run python scripts/bench_inference.py --label torch-gpu-fp16 --device cuda --fp16
+uv run python scripts/ab_runs.py --a KEYWORD_SEMANTIC_CACHE=true --b KEYWORD_SEMANTIC_CACHE=false --repeats 3
+uv run locust -f scripts/throughput.py SteadyUser --host http://localhost:8000 --headless -u 20 -r 5 -t 120s
+uv run python scripts/sweep.py --scenario cold --concurrency 1 2 4 8 16 32 64
+```
+
+---
+
 ## Scripts
 
 All scripts live in `scripts/` and are run **from the repo root** with `uv run`.
