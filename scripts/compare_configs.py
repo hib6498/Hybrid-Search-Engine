@@ -19,22 +19,14 @@ import sys
 
 from ab_runs import ROOT
 
+FOUR_WORKERS = ["WEB_CONCURRENCY=4", "TORCH_NUM_THREADS=1"]
+
 CONFIGS: dict[str, list[str]] = {
     "baseline": [],
-    "faiss1": ["FAISS_NUM_THREADS=1"],
-    "torch1": ["TORCH_NUM_THREADS=1"],
-    "torch4": ["TORCH_NUM_THREADS=4"],
-    "faiss1-pool4": ["FAISS_NUM_THREADS=1", "SEARCH_THREADS=4"],
-    "faiss1-workers2": [
-        "FAISS_NUM_THREADS=1",
-        "WEB_CONCURRENCY=2",
-        "TORCH_NUM_THREADS=2",
-    ],
-    "faiss1-workers4": [
-        "FAISS_NUM_THREADS=1",
-        "WEB_CONCURRENCY=4",
-        "TORCH_NUM_THREADS=1",
-    ],
+    "workers4": FOUR_WORKERS,
+    "workers4-pool2": [*FOUR_WORKERS, "SEARCH_THREADS=2"],
+    "workers4-pool4": [*FOUR_WORKERS, "SEARCH_THREADS=4"],
+    "workers6": ["WEB_CONCURRENCY=6", "TORCH_NUM_THREADS=1"],
 }
 
 

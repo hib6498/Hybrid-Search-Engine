@@ -82,7 +82,7 @@ docker compose up -d redis
 ```bash
 REDIS_HOST=localhost uv run --directory app uvicorn app:app --host 0.0.0.0 --port 8000 --no-access-log
 ```
-`REDIS_HOST` defaults to `redis` (the Docker Compose service name), so it must be set to `localhost` when the server runs outside Docker. Other settings (device, batching, cache switches) are read from a git-ignored `.env`; copy `env.example` to start. Add `--workers 2` to run multiple workers (see *Process layout* below).
+`REDIS_HOST` defaults to `redis` (the Docker Compose service name), so it must be set to `localhost` when the server runs outside Docker. Other settings (device, batching, cache switches) are read from a git-ignored `.env`; copy `env.example` to start. Set `WEB_CONCURRENCY=4` to run multiple workers (see *Process layout* below).
 
 **Or run everything in Docker**
 ```bash
@@ -196,7 +196,7 @@ Flushes all exact and semantic cached queries.
 - **Event loop stays free** — FAISS and BM25 calls run via `asyncio.to_thread`; hybrid mode runs both retrievers concurrently. Query embedding goes through a micro-batcher: concurrent requests are grouped into one model call on a single dedicated thread, so a burst is encoded together and the model is never used from two threads at once (HF tokenizers are not thread-safe). The query is embedded once per request and reused by the semantic cache and FAISS.
 - **Semantic cache** — entries expire with `CACHE_TTL`, are keyed per (query, mode, top_k), and are only matched against entries with the same mode and top_k. The index is `semantic_cache_v2`; the legacy `semantic_cache` index and its documents are dropped on startup.
 - **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
-- **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 2 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
+- **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 4 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
 - **Search threads** — `SEARCH_THREADS` sizes the pool that runs FAISS and BM25; `FAISS_NUM_THREADS` sets the OpenMP threads each FAISS search may use. `scripts/compare_configs.py` measures these against worker and Torch thread counts.
 - **Verify it** — see [Scripts](#scripts) for the lock checks and load tests.
 

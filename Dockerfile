@@ -20,6 +20,6 @@ WORKDIR /app
 
 # Worker count comes from WEB_CONCURRENCY (uvicorn reads it; app_state.py also uses
 # it to split CPU threads between workers). Override at `docker run` / in compose.
-ENV WEB_CONCURRENCY=2
+ENV WEB_CONCURRENCY=4
 
 ENTRYPOINT ["uv", "run", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--limit-concurrency", "256"]

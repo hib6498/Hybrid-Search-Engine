@@ -20,8 +20,8 @@ services:
     # The uvicorn flags are set only in the Dockerfile's ENTRYPOINT.
     environment:
       REDIS_HOST: redis
-      WEB_CONCURRENCY: "2"
-      # TORCH_NUM_THREADS: "2"   # default: cpu_count // WEB_CONCURRENCY
+      WEB_CONCURRENCY: "4"
+      # TORCH_NUM_THREADS: "1"   # default: cpu_count // WEB_CONCURRENCY
     ports:
       - "8000:8000"
     depends_on:
