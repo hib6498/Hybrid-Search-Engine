@@ -116,8 +116,14 @@ class CacheLayer:
             pass  # not present — nothing to migrate
 
         if not await self.index.exists():
-            await self.index.create(overwrite=False)
-            log.info("Semantic cache index created")
+            try:
+                await self.index.create(overwrite=False)
+                log.info("Semantic cache index created")
+            except Exception:
+                # Workers start together, so another one may have created it
+                # between the check and the create.
+                if not await self.index.exists():
+                    raise
         else:
             log.info("Semantic cache index loaded from Redis")
 

@@ -1,6 +1,7 @@
 import os
 import logging
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import pandas as pd
 import bm25s
@@ -24,6 +25,8 @@ from config.config import (
     BATCH_MAX_WAIT_MS,
     QUERY_VEC_CACHE_SIZE,
     STAGE_TIMING,
+    SEARCH_THREADS,
+    FAISS_NUM_THREADS,
 )
 from lib.batch_encoder import BatchedEncoder
 from lib.redis import CacheLayer
@@ -47,6 +50,19 @@ def _configure_threads():
     faiss.omp_set_num_threads(threads)
     log.info(f"Compute threads per worker — {threads} (workers={workers})")
 
+def _build_search_pool() -> ThreadPoolExecutor:
+    workers = SEARCH_THREADS or min(32, (os.cpu_count() or 1) + 4)
+    # OpenMP keeps the thread count per calling thread, so it has to be set from
+    # inside each pool thread.
+    initializer = None
+    if FAISS_NUM_THREADS:
+        initializer = lambda: faiss.omp_set_num_threads(FAISS_NUM_THREADS)
+    log.info(f"Search threads per worker — {workers}")
+    return ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="search", initializer=initializer
+    )
+
+
 @dataclass
 class AppState:
     df: pd.DataFrame = None
@@ -55,6 +71,7 @@ class AppState:
     model: SentenceTransformer = None
     encoder: BatchedEncoder | None = None
     cache: CacheLayer | None = None
+    search_pool: ThreadPoolExecutor | None = None
     # Created with the state object (not in load) so the request-timing
     # middleware can be attached at import time; clear() leaves it alone.
     timer: StageTimer = field(default_factory=lambda: StageTimer(enabled=STAGE_TIMING))
@@ -70,8 +87,11 @@ class AppState:
 
         # The OpenMP thread count is a per-thread setting, so the value set on
         # this thread may not apply to the pool threads that run the searches.
-        pool_threads = await asyncio.to_thread(faiss.omp_get_max_threads)
-        log.info(f"FAISS OpenMP threads seen from a worker thread — {pool_threads}")
+        self.search_pool = _build_search_pool()
+        pool_threads = await asyncio.get_running_loop().run_in_executor(
+            self.search_pool, faiss.omp_get_max_threads
+        )
+        log.info(f"FAISS OpenMP threads seen from a search thread — {pool_threads}")
 
         self.df = self._load_step(
             "dataset", lambda: pd.read_csv(DATA_PATH).reset_index(drop=True)
@@ -103,7 +123,7 @@ class AppState:
         """Reset all fields."""
         log.info("Server shutting down — clearing state")
         self.df = self.bm25 = self.faiss_index = self.model = None
-        self.encoder = self.cache = None
+        self.encoder = self.cache = self.search_pool = None
 
     async def aclose(self):
         """Called from lifespan on shutdown: close Redis cleanly, then reset."""
@@ -111,6 +131,8 @@ class AppState:
             await self.cache.close()
         if self.encoder is not None:
             await self.encoder.stop()
+        if self.search_pool is not None:
+            self.search_pool.shutdown(wait=False)
         self.clear()
 
     def _load_model(self) -> SentenceTransformer:

@@ -43,7 +43,7 @@ async def run_search(stage: str, fn, *args):
         finally:
             state.timer.record(f"{stage}.run", (time.perf_counter() - started) * 1000)
 
-    return await asyncio.to_thread(runner)
+    return await asyncio.get_running_loop().run_in_executor(state.search_pool, runner)
 
 
 app = FastAPI(lifespan=lifespan)

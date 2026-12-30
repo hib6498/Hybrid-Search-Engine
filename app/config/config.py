@@ -54,6 +54,14 @@ QUERY_VEC_CACHE_SIZE = _env_int("QUERY_VEC_CACHE_SIZE", 10000)  # 0 = off
 # requests use the semantic cache anyway.
 KEYWORD_SEMANTIC_CACHE = _env_bool("KEYWORD_SEMANTIC_CACHE", False)
 
+# --- Search threading (per worker) ---------------------------------------
+# Threads that run FAISS and BM25 searches. 0 = min(32, cpu_count + 4).
+SEARCH_THREADS = _env_int("SEARCH_THREADS", 0)
+# OpenMP threads each FAISS search may use. 0 = leave the library's setting.
+# Searches already run side by side, so more than one each can oversubscribe
+# the cores.
+FAISS_NUM_THREADS = _env_int("FAISS_NUM_THREADS", 0)
+
 # Per-stage request timing, reported by /health. Costs two clock reads per stage.
 STAGE_TIMING = _env_bool("STAGE_TIMING", True)
 

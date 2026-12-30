@@ -116,6 +116,7 @@ scripts/
   closed_loop.py     fixed-concurrency Locust scenarios
   sweep.py           concurrency sweep: throughput and latency per level
   ab_runs.py         alternate two server configurations over repeats
+  compare_configs.py sweep several server configurations side by side
   bench_inference.py encoder / search micro-benchmarks
   bench_batcher.py   micro-batcher benchmark
 ```
@@ -196,6 +197,7 @@ Flushes all exact and semantic cached queries.
 - **Semantic cache** — entries expire with `CACHE_TTL`, are keyed per (query, mode, top_k), and are only matched against entries with the same mode and top_k. The index is `semantic_cache_v2`; the legacy `semantic_cache` index and its documents are dropped on startup.
 - **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
 - **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 2 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
+- **Search threads** — `SEARCH_THREADS` sizes the pool that runs FAISS and BM25; `FAISS_NUM_THREADS` sets the OpenMP threads each FAISS search may use. `scripts/compare_configs.py` measures these against worker and Torch thread counts.
 - **Verify it** — see [Scripts](#scripts) for the lock checks and load tests.
 
 ---

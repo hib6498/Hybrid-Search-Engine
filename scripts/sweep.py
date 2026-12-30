@@ -52,7 +52,8 @@ def run_level(concurrency: int, repeat: int, args, out: Path, env: dict) -> dict
         args.port, args.limit_concurrency, env, out / f"server_{label}.log"
     )
     try:
-        health = wait_ready(base, server, args.startup_timeout)
+        workers = int(env.get("WEB_CONCURRENCY") or 1)
+        health = wait_ready(base, server, args.startup_timeout, workers)
         if server.poll() is not None:
             raise RuntimeError("the server started by this run is not running")
         if health.get("cache", {}).get("status") != "ok":
@@ -218,7 +219,7 @@ def main() -> None:
 
     env = {**os.environ, **parse_pairs(args.env)}
     out = ROOT / args.out
-    out.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
 
     results = []
     for repeat in range(1, args.repeats + 1):

@@ -47,17 +47,30 @@ def parse_pairs(items: list[str]) -> dict[str, str]:
     return pairs
 
 
-def wait_ready(base: str, server: subprocess.Popen, timeout_s: float) -> dict:
-    """Block until /health answers; model and index loading takes a while."""
+def wait_ready(
+    base: str, server: subprocess.Popen, timeout_s: float, workers: int = 1
+) -> dict:
+    """Block until every worker answers /health; loading takes a while.
+
+    Workers become ready one at a time, so one answer does not mean all are up.
+    """
     deadline = time.time() + timeout_s
+    ready: set = set()
     while time.time() < deadline:
         if server.poll() is not None:
             raise RuntimeError("server exited during startup; see its log file")
         try:
-            return json.loads(http("GET", f"{base}/health"))
+            health = json.loads(http("GET", f"{base}/health"))
         except Exception:
             time.sleep(1)
-    raise RuntimeError("server did not become ready in time")
+            continue
+        if health.get("cache", {}).get("status") != "ok" and workers > 1:
+            raise RuntimeError("a worker has no Redis cache; see the server log")
+        ready.add(health.get("pid"))
+        if len(ready) >= workers:
+            return health
+        time.sleep(0.1)
+    raise RuntimeError(f"only {len(ready)} of {workers} workers became ready in time")
 
 
 def server_is_up(base: str) -> bool:
