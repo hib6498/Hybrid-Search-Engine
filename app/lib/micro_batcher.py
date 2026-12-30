@@ -25,6 +25,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Hashable, Sequence
 
+from lib.stage_timer import StageTimer
+
 log = logging.getLogger(__name__)
 
 
@@ -37,6 +39,7 @@ class MicroBatcher:
         key_fn: Callable[[Any], Hashable] | None = None,
         name: str = "batcher",
         monitor_lag: bool = False,
+        timer: StageTimer | None = None,
     ):
         self._process_fn = process_fn
         self._max_batch = max(1, int(max_batch_size))
@@ -44,6 +47,7 @@ class MicroBatcher:
         self._key_fn = key_fn
         self._name = name
         self._monitor_lag = monitor_lag
+        self._timer = timer or StageTimer(enabled=False)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
 
         self._queue: asyncio.Queue | None = None
@@ -56,7 +60,7 @@ class MicroBatcher:
         self._items = 0
         self._unique_items = 0
         self._max_seen = 0
-        self._roundtrip_ms = 0.0  # submit -> result back on the event loop
+        self._roundtrip_ms = 0.0  # batch dispatch -> result back on the event loop
         self._thread_ms = 0.0  # time inside process_fn on the worker thread
         self._failed_batches = 0
 
@@ -102,7 +106,7 @@ class MicroBatcher:
         self._inflight = []
         if self._queue is not None:
             while not self._queue.empty():
-                _, fut = self._queue.get_nowait()
+                _, fut, _ = self._queue.get_nowait()
                 if not fut.done():
                     fut.set_exception(closing)
         self._queue = None
@@ -116,8 +120,23 @@ class MicroBatcher:
         if self._queue is None:
             raise RuntimeError(f"{self._name} batcher is not started")
         fut = asyncio.get_running_loop().create_future()
-        self._queue.put_nowait((item, fut))
-        return await fut
+        submitted = time.perf_counter()
+        self._queue.put_nowait((item, fut, submitted))
+        result, process_started, process_ended = await fut
+        self._timer.record(
+            f"{self._name}.queue_wait", (process_started - submitted) * 1000
+        )
+        self._timer.record(
+            f"{self._name}.return_wait", (time.perf_counter() - process_ended) * 1000
+        )
+        return result
+
+    def reset_stats(self):
+        self._batches = self._items = self._unique_items = 0
+        self._max_seen = self._failed_batches = 0
+        self._roundtrip_ms = self._thread_ms = 0.0
+        self._lag_ema_ms = self._lag_max_ms = 0.0
+        self._lag_samples = self._lag_over_20ms = 0
 
     def stats(self) -> dict:
         batches = self._batches or 1
@@ -152,9 +171,12 @@ class MicroBatcher:
     def _timed_process(self, items: list):
         started = time.perf_counter()
         try:
-            return self._process_fn(items)
+            results = self._process_fn(items)
         finally:
-            self._thread_ms += (time.perf_counter() - started) * 1000
+            ended = time.perf_counter()
+            self._thread_ms += (ended - started) * 1000
+            self._timer.record(f"{self._name}.inference", (ended - started) * 1000)
+        return results, started, ended
 
     async def _monitor(self, interval: float = 0.05):
         loop = asyncio.get_running_loop()
@@ -168,7 +190,7 @@ class MicroBatcher:
             if lag_ms > 20:
                 self._lag_over_20ms += 1
 
-    async def _next_batch(self) -> list[tuple[Any, asyncio.Future]]:
+    async def _next_batch(self) -> list[tuple[Any, asyncio.Future, float]]:
         loop = asyncio.get_running_loop()
         batch = [await self._queue.get()]
         deadline = loop.time() + self._max_wait_s
@@ -193,7 +215,7 @@ class MicroBatcher:
             batch = await self._next_batch()
 
             # callers that were cancelled (client went away) need no result
-            live = [(item, fut) for item, fut in batch if not fut.done()]
+            live = [(item, fut) for item, fut, _ in batch if not fut.done()]
             if not live:
                 continue
             self._inflight = [fut for _, fut in live]
@@ -215,7 +237,7 @@ class MicroBatcher:
 
             started = time.perf_counter()
             try:
-                results = await loop.run_in_executor(
+                results, process_started, process_ended = await loop.run_in_executor(
                     self._executor, self._timed_process, unique
                 )
                 if len(results) != len(unique):
@@ -243,5 +265,5 @@ class MicroBatcher:
             for result, futs in zip(results, waiters):
                 for fut in futs:
                     if not fut.done():
-                        fut.set_result(result)
+                        fut.set_result((result, process_started, process_ended))
             self._inflight = []

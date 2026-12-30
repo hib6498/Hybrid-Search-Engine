@@ -15,6 +15,10 @@ interpreter so the server and Locust share one environment:
 Overrides in --env reach both the server and the load generator as real
 environment variables, which win over .env.
 
+The "timed" column is the share of in-app request time covered by the per-stage
+timings. Those averages are printed after the summary and saved to stages.csv.
+With more than one worker they describe only the worker that answered /health.
+
 The "client gap" column is concurrency / throughput minus the mean latency: the
 time a connection spends outside the server's answer. If it is large next to
 the latency, the load generator (not the server) limited that level.
@@ -99,19 +103,77 @@ def read_level(concurrency: int, repeat: int, label: str, out: Path) -> dict:
         "p99": float(agg["99%"]),
         "computed_pct": 100.0 * computed / total if total else 0.0,
         "client_gap": (concurrency / rps * 1000.0 - avg) if rps > 0 else float("nan"),
+        "coverage": coverage_pct(
+            json.loads((out / f"health_{label}.json").read_text()).get("stages", {})
+        ),
     }
+
+
+# Steps of a request that do not overlap one another. Everything else is nested
+# inside one of these or runs in the background.
+REQUEST_STAGES = (
+    "http.before_handler",
+    "cache.exact_lookup",
+    "cache.embed",
+    "cache.semantic_lookup",
+    "cache.lock_acquire",
+    "cache.exact_recheck",
+    "cache.compute",
+    "cache.exact_write",
+    "cache.lock_release",
+    "cache.lock_backoff",
+    "cache.waiter_poll",
+    "search.response",
+    "http.serialize",
+)
+
+
+def coverage_pct(stages: dict) -> float:
+    """Share of the total in-app request time that the request stages add up to."""
+
+    def total(name: str) -> float:
+        stage = stages.get(name)
+        return stage["avg_ms"] * stage["count"] if stage else 0.0
+
+    whole = total("http.search")
+    if not whole:
+        return float("nan")
+    return 100.0 * sum(total(name) for name in REQUEST_STAGES) / whole
+
+
+def read_stages(concurrency: int, repeat: int, out: Path) -> list[dict]:
+    health = json.loads((out / f"health_c{concurrency}_r{repeat}.json").read_text())
+    return [
+        {"concurrency": concurrency, "repeat": repeat, "stage": name, **values}
+        for name, values in health.get("stages", {}).items()
+    ]
+
+
+def print_stages(rows: list[dict]) -> None:
+    levels = sorted({r["concurrency"] for r in rows})
+    cells: dict[tuple[str, int], list[float]] = {}
+    for r in rows:
+        cells.setdefault((r["stage"], r["concurrency"]), []).append(r["avg_ms"])
+    print("\nAverage ms per stage by concurrency (median of repeats):")
+    print(f"{'stage':<28}" + "".join(f"{n:>9}" for n in levels))
+    for stage in sorted({r["stage"] for r in rows}):
+        line = f"{stage:<28}"
+        for n in levels:
+            values = cells.get((stage, n))
+            line += f"{statistics.median(values):>9.2f}" if values else f"{'-':>9}"
+        print(line)
 
 
 def print_table(results: list[dict]) -> None:
     print(
         f"\n{'conc':>5}{'run':>4}{'req/s':>9}{'median':>8}{'avg':>7}{'p95':>7}{'p99':>7}"
-        f"{'fail':>6}{'computed%':>11}{'client gap':>12}"
+        f"{'fail':>6}{'computed%':>11}{'client gap':>12}{'timed':>8}"
     )
     for r in results:
         print(
             f"{r['concurrency']:>5}{r['repeat']:>4}{r['rps']:>9.1f}{r['median']:>8.0f}"
             f"{r['avg']:>7.0f}{r['p95']:>7.0f}{r['p99']:>7.0f}{r['failures']:>6}"
-            f"{r['computed_pct']:>10.0f}%{r['client_gap']:>10.1f}ms"
+            f"{r['computed_pct']:>10.0f}%{r['client_gap']:>10.1f}ms{r['coverage']:>7.0f}%"
         )
 
 
@@ -172,6 +234,17 @@ def main() -> None:
         writer = csv.DictWriter(f, fieldnames=list(results[0]))
         writer.writeheader()
         writer.writerows(results)
+    stage_rows = [
+        row
+        for r in results
+        for row in read_stages(r["concurrency"], r["repeat"], out)
+    ]
+    if stage_rows:
+        with open(out / "stages.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(stage_rows[0]))
+            writer.writeheader()
+            writer.writerows(stage_rows)
+        print_stages(stage_rows)
     print(f"\nFiles are in {out}")
 
 

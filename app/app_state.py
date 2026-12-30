@@ -7,7 +7,6 @@ import bm25s
 import faiss
 import torch
 from sentence_transformers import SentenceTransformer
-from redis.asyncio import BlockingConnectionPool, Redis
 
 from config.config import (
     DATA_PATH,
@@ -28,6 +27,7 @@ from config.config import (
 )
 from lib.batch_encoder import BatchedEncoder
 from lib.redis import CacheLayer
+from lib.redis_timing import TimedConnectionPool, TimedRedis
 from lib.search_index import encode_batch
 from lib.stage_timer import StageTimer
 
@@ -91,6 +91,7 @@ class AppState:
             max_batch_size=BATCH_MAX_SIZE,
             max_wait_ms=BATCH_MAX_WAIT_MS,
             cache_size=QUERY_VEC_CACHE_SIZE,
+            timer=self.timer,
         )
         await self.encoder.start()
         
@@ -151,7 +152,8 @@ class AppState:
         try:
             # Bounded pool + short timeouts: a slow Redis must degrade to "no
             # cache", not stall every request for seconds.
-            pool = BlockingConnectionPool(
+            pool = TimedConnectionPool(
+                timer=self.timer,
                 host=os.getenv("REDIS_HOST", "redis"),
                 port=int(os.getenv("REDIS_PORT", 6379)),
                 db=0,
@@ -161,7 +163,7 @@ class AppState:
                 socket_connect_timeout=REDIS_CONNECT_TIMEOUT_S,
                 socket_timeout=REDIS_SOCKET_TIMEOUT_S,
             )
-            redis_client = Redis(connection_pool=pool)
+            redis_client = TimedRedis(connection_pool=pool, timer=self.timer)
             await redis_client.ping()
             log.info("Redis connected")
             layer = CacheLayer(redis_client, self.encoder, self.timer)

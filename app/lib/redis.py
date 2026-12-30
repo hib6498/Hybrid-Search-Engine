@@ -330,6 +330,10 @@ class CacheLayer:
         with self.timer.measure("cache.semantic_write"):
             await self.set_semantic(*args)
 
+    async def _compute_timed(self, compute, vec) -> list:
+        with self.timer.measure("cache.compute"):
+            return await compute(vec)
+
     async def get_or_compute(
         self,
         query: str,
@@ -354,7 +358,7 @@ class CacheLayer:
         computes by itself, so the guard can never take search down.
         """
         if not self._redis_allowed():  # circuit open — don't touch Redis at all
-            return await compute(None), None
+            return await self._compute_timed(compute, None), None
 
         with self.timer.measure("cache.exact_lookup"):
             cached = await self.get_exact(query, top_k, mode)
@@ -386,7 +390,7 @@ class CacheLayer:
                 acquired = await self._acquire_lock(lock_key, token)
 
             if acquired is None:  # Redis is unhealthy — don't block on it
-                return await compute(vec), None
+                return await self._compute_timed(compute, vec), None
 
             if acquired:
                 try:
@@ -397,8 +401,7 @@ class CacheLayer:
                     if cached is not None:
                         return cached, "coalesced"
 
-                    with self.timer.measure("cache.compute"):
-                        results = await compute(vec)
+                    results = await self._compute_timed(compute, vec)
                     # Exact write happens under the lock so waiters can see it
                     # the moment we release. The semantic write is off the
                     # latency path.
@@ -413,7 +416,8 @@ class CacheLayer:
                         await self._release_lock(lock_key, token)
 
             # Someone else is computing this key — back off, then re-check.
-            await asyncio.sleep(self._backoff_delay(attempt))
+            with self.timer.measure("cache.lock_backoff"):
+                await asyncio.sleep(self._backoff_delay(attempt))
             attempt += 1
 
             with self.timer.measure("cache.waiter_poll"):
@@ -425,8 +429,9 @@ class CacheLayer:
                 log.warning(
                     f"Lock wait exceeded {LOCK_WAIT_MAX_S}s — computing without lock — {lock_key}"
                 )
-                results = await compute(vec)
-                await self.set_exact(query, top_k, mode, results)
+                results = await self._compute_timed(compute, vec)
+                with self.timer.measure("cache.exact_write"):
+                    await self.set_exact(query, top_k, mode, results)
                 self._spawn(self._set_semantic_timed(query, top_k, mode, results, vec))
                 return results, None
 

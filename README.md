@@ -103,6 +103,7 @@ app/
   lib/batch_encoder.py  micro-batched query embeddings + query-vector cache
   lib/micro_batcher.py  generic async micro-batcher
   lib/stage_timer.py    per-stage timings and the request-timing middleware
+  lib/redis_timing.py   Redis pool wait and per-command timings
   lib/rrf_fusion.py  reciprocal rank fusion
   models/            request / response schemas
   data/              dataset
@@ -155,6 +156,21 @@ scripts/
 
 ### `GET /health`
 Returns server status, question count, vector count, and cache status (exact + semantic entry counts).
+
+`/health` also reports per-stage timings under `stages`, for the worker process named by `pid`:
+
+| Prefix | What it times |
+|---|---|
+| `http.*` | the whole request (also split by outcome), the work before the handler, response serialization |
+| `cache.*` | each step of the cache lookup, lock and write path |
+| `encoder.*` | batch queue wait, model inference, hand-back to the caller |
+| `redis.*` | waiting for a pooled connection, then each command |
+| `search.*` | FAISS, BM25, rank fusion, thread pool queueing |
+
+Stages nest (`cache.compute` contains `search.*`), so they do not all add up.
+
+### `DELETE /stats`
+Zeroes the timings and encoder counters of the worker that serves the request.
 
 ### `DELETE /cache`
 Flushes all exact and semantic cached queries.

@@ -55,6 +55,12 @@ class StageTimer:
             self._count[stage] += 1
             self._total_ms[stage] += ms
 
+    def reset(self):
+        with self._lock:
+            self._recent.clear()
+            self._count.clear()
+            self._total_ms.clear()
+
     def snapshot(self) -> dict:
         with self._lock:
             copies = {s: (list(d), self._count[s], self._total_ms[s])
@@ -72,6 +78,12 @@ class StageTimer:
                 "max_ms": round(ordered[-1], 2),
             }
         return out
+
+
+# Keys in the ASGI scope, which the handler and the middleware share.
+REQUEST_STARTED = "timing.request_started"
+HANDLER_DONE = "timing.handler_done"
+OUTCOME = "timing.outcome"
 
 
 class RequestTimingMiddleware:
@@ -98,8 +110,22 @@ class RequestTimingMiddleware:
             await self.app(scope, receive, send)
             return
         started = time.perf_counter()
+        scope[REQUEST_STARTED] = started
+
+        async def timed_send(message):
+            # Response validation and JSON encoding happen inside the framework,
+            # after the handler returns and before the first message goes out.
+            if message["type"] == "http.response.start" and HANDLER_DONE in scope:
+                self.timer.record(
+                    "http.serialize",
+                    (time.perf_counter() - scope[HANDLER_DONE]) * 1000,
+                )
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, timed_send)
         finally:
+            elapsed = (time.perf_counter() - started) * 1000
             stage = "http." + scope["path"].strip("/")
-            self.timer.record(stage, (time.perf_counter() - started) * 1000)
+            self.timer.record(stage, elapsed)
+            self.timer.record(f"{stage}.{scope.get(OUTCOME, 'error')}", elapsed)

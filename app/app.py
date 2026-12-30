@@ -1,12 +1,18 @@
 import asyncio
 import logging
+import os
 import time
 from models.search_models import SearchRequest, SearchResponse, SearchResult
 from app_state import state
 from lib.search_index import search_keyword, search_semantic
 from lib.rrf_fusion import rrf_fusion
-from lib.stage_timer import RequestTimingMiddleware
-from fastapi import FastAPI, HTTPException
+from lib.stage_timer import (
+    HANDLER_DONE,
+    OUTCOME,
+    REQUEST_STARTED,
+    RequestTimingMiddleware,
+)
+from fastapi import FastAPI, HTTPException, Request
 from contextlib import asynccontextmanager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s — %(message)s")
@@ -45,7 +51,14 @@ app.add_middleware(RequestTimingMiddleware, timer=state.timer)
 
 
 @app.post("/search", response_model=SearchResponse)
-async def search(req: SearchRequest):
+async def search(req: SearchRequest, request: Request):
+    started = request.scope.get(REQUEST_STARTED)
+    if started is not None:
+        # Body read, routing and request validation.
+        state.timer.record(
+            "http.before_handler", (time.perf_counter() - started) * 1000
+        )
+
     if req.mode not in ("hybrid", "semantic", "keyword"):
         raise HTTPException(
             status_code=400, detail="mode must be hybrid | semantic | keyword"
@@ -107,13 +120,17 @@ async def search(req: SearchRequest):
     else:
         results, cache_type = await compute(None), None
 
-    return SearchResponse(
-        query=req.query,
-        mode=req.mode,
-        results=[SearchResult(**r) for r in results],
-        cached=cache_type is not None,
-        cache_type=cache_type,
-    )
+    with state.timer.measure("search.response"):
+        response = SearchResponse(
+            query=req.query,
+            mode=req.mode,
+            results=[SearchResult(**r) for r in results],
+            cached=cache_type is not None,
+            cache_type=cache_type,
+        )
+    request.scope[OUTCOME] = cache_type or "computed"
+    request.scope[HANDLER_DONE] = time.perf_counter()
+    return response
 
 
 @app.get("/health")
@@ -137,12 +154,23 @@ async def health():
 
     return {
         "status": "ok",
+        # Timings are per process, so this says which worker they came from.
+        "pid": os.getpid(),
         "questions": state.df.shape[0],
         "vectors": state.faiss_index.ntotal,
         "cache": cache_info,
         "encoder": encoder_info,
         "stages": state.timer.snapshot(),
     }
+
+
+@app.delete("/stats")
+async def reset_stats():
+    """Zero the timings of the worker that serves this request."""
+    state.timer.reset()
+    if state.encoder:
+        state.encoder.reset_stats()
+    return {"pid": os.getpid()}
 
 
 @app.delete("/cache")

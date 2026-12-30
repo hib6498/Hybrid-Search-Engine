@@ -16,6 +16,7 @@ from typing import Callable
 import numpy as np
 
 from lib.micro_batcher import MicroBatcher
+from lib.stage_timer import StageTimer
 
 
 class BatchedEncoder:
@@ -25,6 +26,7 @@ class BatchedEncoder:
         max_batch_size: int = 32,
         max_wait_ms: float = 2.0,
         cache_size: int = 0,
+        timer: StageTimer | None = None,
     ):
         """encode_fn takes a list of texts and returns an (n, dim) float32 array."""
         self._batcher = MicroBatcher(
@@ -34,6 +36,7 @@ class BatchedEncoder:
             key_fn=lambda text: text,
             name="encoder",
             monitor_lag=True,
+            timer=timer,
         )
         self._cache_size = max(0, int(cache_size))
         self._lru: OrderedDict[str, np.ndarray] = OrderedDict()
@@ -45,6 +48,11 @@ class BatchedEncoder:
 
     async def stop(self):
         await self._batcher.stop()
+
+    def reset_stats(self):
+        """Zero the counters. Cached vectors are kept."""
+        self._batcher.reset_stats()
+        self._hits = self._misses = 0
 
     async def encode(self, text: str) -> np.ndarray:
         if self._cache_size:

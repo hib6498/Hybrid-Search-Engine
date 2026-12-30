@@ -164,6 +164,15 @@ def warm_cache(environment, **_):
     print(f"[closed_loop] warmed {len(jobs)} requests")
 
 
+# Registered after warm_cache, so it runs once warming has finished.
+@events.test_start.add_listener
+def reset_server_timings(environment, **_):
+    try:
+        requests.delete(f"{environment.host}/stats", timeout=10).raise_for_status()
+    except requests.RequestException as e:
+        print(f"[closed_loop] could not reset server timings: {e}")
+
+
 @events.test_stop.add_listener
 def report(environment, **_):
     print(f"[closed_loop] outcomes: {dict(OUTCOMES)}")
