@@ -100,6 +100,7 @@ app/
   config/config.py   paths, cache TTL, lock + circuit-breaker settings
   lib/redis.py       two-tier cache, stampede lock, circuit breaker
   lib/search_index.py  FAISS and BM25S search, batched SBERT encoding
+  lib/faiss_index.py  index types: build and search settings
   lib/batch_encoder.py  micro-batched query embeddings + query-vector cache
   lib/micro_batcher.py  generic async micro-batcher
   lib/stage_timer.py    per-stage timings and the request-timing middleware
@@ -119,6 +120,7 @@ scripts/
   compare_configs.py sweep several server configurations side by side
   bench_inference.py encoder / search micro-benchmarks
   bench_batcher.py   micro-batcher benchmark
+  bench_index.py     recall and speed of each FAISS index type
 ```
 
 ---
@@ -297,6 +299,13 @@ uv run python scripts/ab_runs.py --a KEYWORD_SEMANTIC_CACHE=true --b KEYWORD_SEM
 
 ### `bench_inference.py` and `bench_batcher.py`
 Encoder and search micro-benchmarks that need no running server; results are saved to `bench_results/`.
+
+### `bench_index.py`
+Compares the `flat`, `flat_ip`, `hnsw` and `ivf` indexes on recall@5 against exact search, latency and concurrent throughput. Pick one with `FAISS_INDEX`, tune it with `FAISS_EF_SEARCH` or `FAISS_NPROBE`, and clear the cache after switching, because cached results came from the previous index.
+```bash
+uv run python scripts/bench_index.py
+uv run python scripts/compare_configs.py --group index
+```
 
 ### `throughput.py`
 Locust load tests with three scenarios. Pick one by passing its class name, and run **one scenario per run**. The server must already be running.

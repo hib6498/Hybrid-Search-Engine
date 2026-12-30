@@ -38,8 +38,6 @@ CACHE_TTL = 3600
 EMBEDDING_DIM = 384
 SEMANTIC_THRESHOLD = 0.92
 
-REQUIRED_PATHS = [DATA_PATH, EMB_PATH, BM25_PATH, FAISS_PATH]
-
 # --- Inference settings (all overridable from .env) ---------------------
 DEVICE = _env_str("DEVICE", "cpu")  # cpu | cuda | auto
 USE_FP16 = _env_bool("USE_FP16", False)  # only meaningful when DEVICE=cuda
@@ -61,6 +59,17 @@ SEARCH_THREADS = _env_int("SEARCH_THREADS", 0)
 # Searches already run side by side, so more than one each oversubscribes the
 # cores.
 FAISS_NUM_THREADS = _env_int("FAISS_NUM_THREADS", 1)
+
+# --- FAISS index ----------------------------------------------------------
+# flat | flat_ip | hnsw | ivf (see lib/faiss_index.py)
+FAISS_INDEX = _env_str("FAISS_INDEX", "flat")
+# Higher values find more of the true neighbours and search more slowly.
+FAISS_EF_SEARCH = _env_int("FAISS_EF_SEARCH", 64)  # hnsw
+FAISS_NPROBE = _env_int("FAISS_NPROBE", 16)  # ivf
+# Build-time settings: delete the index file and rebuild after changing one.
+HNSW_M = 32
+HNSW_EF_CONSTRUCTION = 200
+IVF_NLIST = 256
 
 # Per-stage request timing, reported by /health. Costs two clock reads per stage.
 STAGE_TIMING = _env_bool("STAGE_TIMING", True)

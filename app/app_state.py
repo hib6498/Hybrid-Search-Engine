@@ -11,10 +11,13 @@ from sentence_transformers import SentenceTransformer
 
 from config.config import (
     DATA_PATH,
+    EMB_PATH,
     BM25_PATH,
     FAISS_PATH,
+    FAISS_INDEX,
+    FAISS_EF_SEARCH,
+    FAISS_NPROBE,
     SBERT_MODEL,
-    REQUIRED_PATHS,
     REDIS_CONNECT_TIMEOUT_S,
     REDIS_SOCKET_TIMEOUT_S,
     REDIS_MAX_CONNECTIONS,
@@ -29,6 +32,7 @@ from config.config import (
     FAISS_NUM_THREADS,
 )
 from lib.batch_encoder import BatchedEncoder
+from lib.faiss_index import INDEX_FILES, set_search_params
 from lib.redis import CacheLayer
 from lib.redis_timing import TimedConnectionPool, TimedRedis
 from lib.search_index import encode_batch
@@ -78,7 +82,11 @@ class AppState:
 
     async def load(self):
         # called on app startup
-        if not all(os.path.exists(p) for p in REQUIRED_PATHS):
+        if FAISS_INDEX not in INDEX_FILES:
+            raise RuntimeError(f"FAISS_INDEX must be one of {list(INDEX_FILES)}")
+        faiss_path = os.path.join(os.path.dirname(FAISS_PATH), INDEX_FILES[FAISS_INDEX])
+        required = [DATA_PATH, EMB_PATH, BM25_PATH, faiss_path]
+        if not all(os.path.exists(p) for p in required):
             raise RuntimeError(
                 "One or more indexes missing — run build_indexes.py first"
             )
@@ -100,8 +108,9 @@ class AppState:
             "BM25 index", lambda: bm25s.BM25.load(BM25_PATH, mmap=True)
         )
         self.faiss_index = self._load_step(
-            "FAISS index", lambda: faiss.read_index(FAISS_PATH)
+            f"FAISS index ({FAISS_INDEX})", lambda: faiss.read_index(faiss_path)
         )
+        set_search_params(self.faiss_index, FAISS_EF_SEARCH, FAISS_NPROBE)
         self.model = self._load_step(
             f"SBERT model ({SBERT_MODEL})", self._load_model
         )

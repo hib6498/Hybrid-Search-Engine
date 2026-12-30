@@ -3,7 +3,7 @@ import threading
 import numpy as np
 import pandas as pd
 from sentence_transformers import SentenceTransformer
-from faiss import Index
+from faiss import METRIC_INNER_PRODUCT, Index
 import bm25s
 
 # HuggingFace fast tokenizers can raise "Already borrowed" when one model is
@@ -31,6 +31,10 @@ def encode_batch(sbert: SentenceTransformer, texts: list[str]) -> np.ndarray:
 
 def search_semantic(index: Index, df: pd.DataFrame, top_k: int, vec: np.ndarray):
     scores, indices = index.search(vec.reshape(1, -1), top_k)
+    if index.metric_type == METRIC_INNER_PRODUCT:
+        # The API reports squared L2 distance. For unit vectors that is
+        # 2 - 2 * inner product, so scores mean the same for every index type.
+        scores = 2.0 - 2.0 * scores
     return build_semantic_results(df, scores[0], indices[0])
 
 

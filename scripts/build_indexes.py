@@ -1,9 +1,13 @@
 import os
+import sys
 import logging
 import numpy as np
 import pandas as pd
 import faiss
 import bm25s
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
+from lib.faiss_index import INDEX_FILES, build_index  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s — %(message)s")
 log = logging.getLogger(__name__)
@@ -49,16 +53,14 @@ else:
     np.save(EMB_PATH, embeddings)
     log.info(f"Embeddings saved to {EMB_PATH}, shape: {embeddings.shape}")
 
-if os.path.exists(FAISS_PATH):
-    log.info("FAISS index found on disk, loading")
-    faiss_index = faiss.read_index(FAISS_PATH)
-    log.info(f"FAISS index loaded, total vectors: {faiss_index.ntotal}")
-else:
-    log.info("FAISS index not found, building FlatL2")
-    dim = embeddings.shape[1]
-    faiss_index = faiss.IndexFlatL2(dim)
-    faiss_index.add(embeddings)
-    faiss.write_index(faiss_index, FAISS_PATH)
-    log.info(f"FAISS index built and saved to {FAISS_PATH}, total vectors: {faiss_index.ntotal}")
+for kind, filename in INDEX_FILES.items():
+    path = os.path.join(os.path.dirname(FAISS_PATH), filename)
+    if os.path.exists(path):
+        log.info(f"FAISS {kind} index found on disk")
+        continue
+    log.info(f"Building FAISS {kind} index")
+    faiss_index = build_index(kind, embeddings)
+    faiss.write_index(faiss_index, path)
+    log.info(f"Saved to {path}, total vectors: {faiss_index.ntotal}")
 
 log.info("All indexes ready")

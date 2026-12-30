@@ -158,6 +158,7 @@ async def health():
         "pid": os.getpid(),
         "questions": state.df.shape[0],
         "vectors": state.faiss_index.ntotal,
+        "index": type(state.faiss_index).__name__,
         "cache": cache_info,
         "encoder": encoder_info,
         "stages": state.timer.snapshot(),

@@ -27,6 +27,15 @@ CONFIGS: dict[str, list[str]] = {
     "workers4-pool2": [*FOUR_WORKERS, "SEARCH_THREADS=2"],
     "workers4-pool4": [*FOUR_WORKERS, "SEARCH_THREADS=4"],
     "workers6": ["WEB_CONCURRENCY=6", "TORCH_NUM_THREADS=1"],
+    "index-flat": [*FOUR_WORKERS, "FAISS_INDEX=flat"],
+    "index-flat_ip": [*FOUR_WORKERS, "FAISS_INDEX=flat_ip"],
+    "index-hnsw": [*FOUR_WORKERS, "FAISS_INDEX=hnsw"],
+    "index-ivf": [*FOUR_WORKERS, "FAISS_INDEX=ivf"],
+}
+
+GROUPS = {
+    "threads": [n for n in CONFIGS if not n.startswith("index-")],
+    "index": [n for n in CONFIGS if n.startswith("index-")],
 }
 
 
@@ -43,10 +52,15 @@ def main() -> None:
     p.add_argument("--concurrency", type=int, nargs="+", default=[8, 32, 64])
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--duration", type=int, default=45)
+    p.add_argument("--group", choices=list(GROUPS), default="threads")
     p.add_argument(
-        "--configs", nargs="+", choices=list(CONFIGS), default=list(CONFIGS)
+        "--configs",
+        nargs="+",
+        choices=list(CONFIGS),
+        help="override the group; the first one is the reference",
     )
     args = p.parse_args()
+    args.configs = args.configs or GROUPS[args.group]
 
     base = ROOT / "sweep_results" / "configs" / args.scenario
     base.mkdir(parents=True, exist_ok=True)
@@ -88,7 +102,7 @@ def write_comparison(path, args, results) -> None:
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
-            ["config", "concurrency", "runs", "rps", "rps_vs_baseline_pct",
+            ["config", "concurrency", "runs", "rps", "rps_vs_first_pct",
              "p99_ms", "failures"]
         )
         for name in args.configs:
@@ -97,7 +111,7 @@ def write_comparison(path, args, results) -> None:
                 if not rows:
                     continue
                 rps = statistics.median(float(r["rps"]) for r in rows)
-                base_rows = results.get(("baseline", n))
+                base_rows = results.get((args.configs[0], n))
                 change = ""
                 if base_rows:
                     ref = statistics.median(float(r["rps"]) for r in base_rows)
