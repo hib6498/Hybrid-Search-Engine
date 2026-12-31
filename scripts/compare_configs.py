@@ -35,10 +35,25 @@ CONFIGS: dict[str, list[str]] = {
     "encoder-onnx": [*FOUR_WORKERS, "ENCODER_BACKEND=onnx"],
 }
 
+for name, pipeline, algo in (
+    ("request-base", "false", "flat"),
+    ("request-pipeline", "true", "flat"),
+    ("request-hnsw", "false", "hnsw"),
+    ("request-both", "true", "hnsw"),
+):
+    CONFIGS[name] = [
+        *FOUR_WORKERS,
+        f"REDIS_PIPELINE={pipeline}",
+        f"SEMANTIC_INDEX_ALGO={algo}",
+    ]
+
 GROUPS = {
-    "threads": [n for n in CONFIGS if not n.startswith(("index-", "encoder-"))],
+    "threads": [
+        n for n in CONFIGS if not n.startswith(("index-", "encoder-", "request-"))
+    ],
     "index": [n for n in CONFIGS if n.startswith("index-")],
     "encoder": [n for n in CONFIGS if n.startswith("encoder-")],
+    "request": [n for n in CONFIGS if n.startswith("request-")],
 }
 
 

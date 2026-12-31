@@ -29,6 +29,11 @@ def encode_batch(sbert: SentenceTransformer, texts: list[str]) -> np.ndarray:
         ).astype("float32")
 
 
+def _document(df: pd.DataFrame, idx: int) -> dict:
+    # Scalar access: df.iloc[idx] would build a whole Series for each result.
+    return {"title": df["Title"].iat[idx], "tags": str(df["Tags"].iat[idx])}
+
+
 def search_semantic(index: Index, df: pd.DataFrame, top_k: int, vec: np.ndarray):
     scores, indices = index.search(vec.reshape(1, -1), top_k)
     if index.metric_type == METRIC_INNER_PRODUCT:
@@ -44,12 +49,10 @@ def build_semantic_results(df: pd.DataFrame, scores, indices):
     for rank, (score, idx) in enumerate(zip(scores, indices)):
         if idx == -1:
             continue
-        row = df.iloc[int(idx)]
         results.append(
             {
                 "id": int(idx),
-                "title": row["Title"],
-                "tags": str(row["Tags"]),
+                **_document(df, int(idx)),
                 "score": float(score),
                 "rank": rank,
                 "method": "semantic",
@@ -65,12 +68,10 @@ def search_keyword(index: bm25s.BM25, df: pd.DataFrame, query: str, top_k: int):
 
     results = []
     for rank, (idx, score) in enumerate(zip(indices[0], scores[0])):
-        row = df.iloc[int(idx)]
         results.append(
             {
                 "id": int(idx),
-                "title": row["Title"],
-                "tags": str(row["Tags"]),
+                **_document(df, int(idx)),
                 "score": float(score),
                 "rank": rank,
                 "method": "keyword",

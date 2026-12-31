@@ -32,35 +32,49 @@ from config.config import (
     SEMANTIC_THRESHOLD,
     STATS_CACHE_TTL_S,
     KEYWORD_SEMANTIC_CACHE,
+    REDIS_PIPELINE,
+    SEMANTIC_HNSW_EF_RUNTIME,
+    SEMANTIC_INDEX_ALGO,
 )
 from lib.batch_encoder import BatchedEncoder
 from lib.stage_timer import StageTimer
 
 log = logging.getLogger(__name__)
 
-SCHEMA = {
-    "index": {
-        "name": SEMANTIC_INDEX_NAME,
-        "prefix": SEMANTIC_PREFIX,
-    },
-    "fields": [
-        {"name": "query", "type": "text"},
-        {"name": "result", "type": "text"},
-        # Cached results depend on these, so the vector search filters on them.
-        {"name": "mode", "type": "tag"},
-        {"name": "top_k", "type": "numeric"},
-        {
-            "name": "embedding",
-            "type": "vector",
-            "attrs": {
-                "dims": EMBEDDING_DIM,
-                "distance_metric": "cosine",
-                "algorithm": "flat",
-                "datatype": "float32",
-            },
-        },
-    ],
-}
+def semantic_index_names() -> tuple[str, str]:
+    """(index name, key prefix). Each algorithm gets its own, so switching never
+    reuses an index built the other way."""
+    if SEMANTIC_INDEX_ALGO == "flat":
+        return SEMANTIC_INDEX_NAME, SEMANTIC_PREFIX
+    # Not an extension of SEMANTIC_PREFIX, or the flat index would pick up
+    # these documents too.
+    return f"{SEMANTIC_INDEX_NAME}_hnsw", "scache_hnsw"
+
+
+def semantic_schema() -> dict:
+    if SEMANTIC_INDEX_ALGO not in ("flat", "hnsw"):
+        raise ValueError("SEMANTIC_INDEX_ALGO must be flat or hnsw")
+    name, prefix = semantic_index_names()
+    vector = {
+        "dims": EMBEDDING_DIM,
+        "distance_metric": "cosine",
+        "algorithm": SEMANTIC_INDEX_ALGO,
+        "datatype": "float32",
+    }
+    if SEMANTIC_INDEX_ALGO == "hnsw":
+        vector.update(m=16, ef_construction=200, ef_runtime=SEMANTIC_HNSW_EF_RUNTIME)
+    return {
+        "index": {"name": name, "prefix": prefix},
+        "fields": [
+            {"name": "query", "type": "text"},
+            {"name": "result", "type": "text"},
+            # Cached results depend on these, so the vector search filters on them.
+            {"name": "mode", "type": "tag"},
+            {"name": "top_k", "type": "numeric"},
+            {"name": "embedding", "type": "vector", "attrs": vector},
+        ],
+    }
+
 
 # Compare-and-delete: only the lock's owner may release it. Without this, a slow
 # holder whose lock already expired would delete the *next* holder's lock.
@@ -101,7 +115,7 @@ class CacheLayer:
 
     async def init(self):
         log.info("Initialising semantic cache index")
-        schema = IndexSchema.from_dict(SCHEMA)
+        schema = IndexSchema.from_dict(semantic_schema())
         self.index = AsyncSearchIndex(schema, redis_client=self.redis)
 
         # Entries under the legacy index name lack the TTL, mode and top_k fields this
@@ -180,7 +194,7 @@ class CacheLayer:
     def semantic_key(self, query: str, top_k: int, mode: str) -> str:
         # Stable per (query, mode, top_k): rewriting overwrites instead of piling up.
         digest = hashlib.sha1(self.exact_key(query, top_k, mode).encode()).hexdigest()
-        return f"{SEMANTIC_PREFIX}:{digest}"
+        return f"{semantic_index_names()[1]}:{digest}"
 
     async def _embed_async(self, query: str) -> np.ndarray | None:
         """Embed once per request; the encoder batches concurrent requests."""
@@ -321,6 +335,48 @@ class CacheLayer:
             log.warning(f"Redis lock acquire error — {e}")
             return None
 
+    async def _lock_and_read(self, lock_key: str, token: str, key: str):
+        """Try the lock and re-read the cache in one round trip.
+
+        Returns (acquired, results). `acquired` is None if Redis is unusable.
+        """
+        if not self._redis_allowed():
+            return None, None
+        try:
+            async with self.redis.pipeline(transaction=False) as pipe:
+                pipe.set(lock_key, token, nx=True, px=LOCK_TTL_MS)
+                pipe.get(key)
+                locked, value = await pipe.execute()
+            self._redis_ok()
+        except RedisError as e:
+            self._redis_failed(e)
+            log.warning(f"Redis lock acquire error — {e}")
+            return None, None
+        try:
+            return bool(locked), json.loads(value) if value else None
+        except ValueError as e:
+            log.warning(f"Corrupt exact cache entry — {key} — {e}")
+            return bool(locked), None
+
+    async def _write_and_release(
+        self, key: str, results: list, lock_key: str, token: str
+    ):
+        """Store the results and release the lock in one round trip, in that
+        order, so a waiter never sees the lock gone before the results exist."""
+        if not self._redis_allowed():
+            return  # the lock TTL will free it
+        try:
+            async with self.redis.pipeline(transaction=False) as pipe:
+                pipe.set(key, json.dumps(results), ex=CACHE_TTL, nx=True)
+                # Plain EVAL: a registered script would cost the pipeline an
+                # extra round trip to check that the server has it.
+                pipe.eval(_RELEASE_LUA, 1, lock_key, token)
+                await pipe.execute()
+            self._redis_ok()
+        except RedisError as e:
+            self._redis_failed(e)
+            log.warning(f"Redis write and release error — {e}")
+
     async def _release_lock(self, lock_key: str, token: str):
         if not self._redis_allowed():
             return  # the lock TTL will free it
@@ -392,18 +448,28 @@ class CacheLayer:
         attempt = 0
 
         while True:
+            current = None
             with self.timer.measure("cache.lock_acquire"):
-                acquired = await self._acquire_lock(lock_key, token)
+                if REDIS_PIPELINE:
+                    acquired, current = await self._lock_and_read(
+                        lock_key, token, self.exact_key(query, top_k, mode)
+                    )
+                else:
+                    acquired = await self._acquire_lock(lock_key, token)
 
             if acquired is None:  # Redis is unhealthy — don't block on it
                 return await self._compute_timed(compute, vec), None
 
             if acquired:
+                released = False
                 try:
                     # Double-check: the previous holder may have populated the
                     # cache between our miss and us taking the lock.
-                    with self.timer.measure("cache.exact_recheck"):
-                        cached = await self.get_exact(query, top_k, mode)
+                    if REDIS_PIPELINE:
+                        cached = current
+                    else:
+                        with self.timer.measure("cache.exact_recheck"):
+                            cached = await self.get_exact(query, top_k, mode)
                     if cached is not None:
                         return cached, "coalesced"
 
@@ -412,14 +478,24 @@ class CacheLayer:
                     # the moment we release. The semantic write is off the
                     # latency path.
                     with self.timer.measure("cache.exact_write"):
-                        await self.set_exact(query, top_k, mode, results)
+                        if REDIS_PIPELINE:
+                            await self._write_and_release(
+                                self.exact_key(query, top_k, mode),
+                                results,
+                                lock_key,
+                                token,
+                            )
+                            released = True
+                        else:
+                            await self.set_exact(query, top_k, mode, results)
                     self._spawn(
                         self._set_semantic_timed(query, top_k, mode, results, vec)
                     )
                     return results, None
                 finally:
-                    with self.timer.measure("cache.lock_release"):
-                        await self._release_lock(lock_key, token)
+                    if not released:
+                        with self.timer.measure("cache.lock_release"):
+                            await self._release_lock(lock_key, token)
 
             # Someone else is computing this key — back off, then re-check.
             with self.timer.measure("cache.lock_backoff"):

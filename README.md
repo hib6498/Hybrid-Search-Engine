@@ -202,6 +202,9 @@ Flushes all exact and semantic cached queries.
 - **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
 - **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 4 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
 - **Search threads** — `SEARCH_THREADS` sizes the pool that runs FAISS and BM25; `FAISS_NUM_THREADS` sets the OpenMP threads each FAISS search may use. `scripts/compare_configs.py` measures these against worker and Torch thread counts.
+- **Redis round trips** — `REDIS_PIPELINE=true` sends the lock with the cache re-read, and the result write with the lock release, as one round trip each. The `redis.<COMMAND>` timings do not include pipelined commands.
+- **Semantic cache index** — `SEMANTIC_INDEX_ALGO=hnsw` keeps lookups from slowing as the cache fills, at the risk of missing some hits.
+- `scripts/compare_configs.py --group request` measures both.
 - **Verify it** — see [Scripts](#scripts) for the lock checks and load tests.
 
 ---

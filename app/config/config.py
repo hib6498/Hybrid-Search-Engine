@@ -97,6 +97,15 @@ SEMANTIC_PREFIX = "scache_v2"  # must not start with the legacy "semcache" prefi
 LEGACY_SEMANTIC_INDEX_NAME = "semantic_cache"  # dropped (with its docs) on startup
 
 # --- Cache-stampede guard (distributed single-flight lock) --------------
+# Send the lock with the cache re-read, and the result write with the lock
+# release, as one round trip each.
+REDIS_PIPELINE = _env_bool("REDIS_PIPELINE", False)
+
+# Vector index of the semantic cache. "flat" compares every entry, so it slows
+# down as the cache fills; "hnsw" is approximate and may miss some hits.
+SEMANTIC_INDEX_ALGO = _env_str("SEMANTIC_INDEX_ALGO", "flat")  # flat | hnsw
+SEMANTIC_HNSW_EF_RUNTIME = _env_int("SEMANTIC_HNSW_EF_RUNTIME", 40)
+
 LOCK_PREFIX = "lock"
 LOCK_TTL_MS = 10_000  # must comfortably exceed worst-case search time
 LOCK_WAIT_MAX_S = 5.0  # how long a loser waits for the winner before computing itself

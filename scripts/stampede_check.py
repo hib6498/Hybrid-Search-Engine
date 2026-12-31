@@ -74,6 +74,9 @@ class FakeRedis:
         self.data[key] = (value, time.monotonic() + ttl if ttl else None)
         return True
 
+    def pipeline(self, transaction=True):
+        return FakePipeline(self)
+
     async def keys(self, *_a, **_k):
         raise AssertionError("KEYS must never be used")
 
@@ -87,6 +90,35 @@ class FakeRedis:
         for k in keys:
             self.data.pop(k, None)
         return len(keys)
+
+
+class FakePipeline:
+    """Queued commands run in order, as one round trip."""
+
+    def __init__(self, redis):
+        self.redis = redis
+        self.queued = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        self.queued = []
+
+    def set(self, *args, **kwargs):
+        self.queued.append(lambda: self.redis.set(*args, **kwargs))
+
+    def get(self, key):
+        self.queued.append(lambda: self.redis.get(key))
+
+    def eval(self, _lua, _numkeys, key, token):
+        self.queued.append(lambda: FakeScript(self.redis)([key], [token]))
+
+    async def execute(self):
+        if self.redis.fail:
+            self.redis.calls += 1
+            raise RedisError("boom")
+        return [await command() for command in self.queued]
 
 
 def make_layer(redis):
@@ -236,6 +268,7 @@ def test_backoff_has_jitter_and_cap():
 
 
 async def main():
+    mod.REDIS_PIPELINE = False
     test_backoff_has_jitter_and_cap()
     await test_single_flight()
     await test_warm_hit_skips_lock()
@@ -244,6 +277,13 @@ async def main():
     await test_wait_timeout_fails_open()
     await test_clear_uses_scan_and_keeps_locks()
     await test_stats_memoised()
+
+    print("\nwith REDIS_PIPELINE on:")
+    mod.REDIS_PIPELINE = True
+    await test_single_flight()
+    await test_warm_hit_skips_lock()
+    await test_breaker_opens_and_recovers()
+    await test_wait_timeout_fails_open()
     print("\nall checks passed")
 
 
