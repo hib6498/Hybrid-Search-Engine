@@ -1,0 +1,15 @@
+# Runs the encoder on an NVIDIA GPU. Needs the NVIDIA Container Toolkit on the host.
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+services:
+  search_engine:
+    environment:
+      DEVICE: cuda
+      USE_FP16: "true"
+      TORCH_NUM_THREADS: "1"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -84,9 +84,13 @@ REDIS_HOST=localhost uv run --directory app uvicorn app:app --host 0.0.0.0 --por
 ```
 `REDIS_HOST` defaults to `redis` (the Docker Compose service name), so it must be set to `localhost` when the server runs outside Docker. Other settings (device, batching, cache switches) are read from a git-ignored `.env`; copy `env.example` to start. Set `WEB_CONCURRENCY=4` to run multiple workers (see *Process layout* below).
 
-**Or run everything in Docker**
+**Or run everything in Docker** (build the indexes first; they are copied into the image)
 ```bash
 docker compose up --build
+```
+The container encodes on the CPU. To use an NVIDIA GPU, install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and add the GPU override:
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
 ```
 
 ---
