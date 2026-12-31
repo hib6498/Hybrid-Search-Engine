@@ -31,11 +31,14 @@ CONFIGS: dict[str, list[str]] = {
     "index-flat_ip": [*FOUR_WORKERS, "FAISS_INDEX=flat_ip"],
     "index-hnsw": [*FOUR_WORKERS, "FAISS_INDEX=hnsw"],
     "index-ivf": [*FOUR_WORKERS, "FAISS_INDEX=ivf"],
+    "encoder-torch": [*FOUR_WORKERS, "ENCODER_BACKEND=torch"],
+    "encoder-onnx": [*FOUR_WORKERS, "ENCODER_BACKEND=onnx"],
 }
 
 GROUPS = {
-    "threads": [n for n in CONFIGS if not n.startswith("index-")],
+    "threads": [n for n in CONFIGS if not n.startswith(("index-", "encoder-"))],
     "index": [n for n in CONFIGS if n.startswith("index-")],
+    "encoder": [n for n in CONFIGS if n.startswith("encoder-")],
 }
 
 

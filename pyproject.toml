@@ -17,6 +17,11 @@ dependencies = [
     "uvicorn[standard]>=0.50.2",
 ]
 
+[project.optional-dependencies]
+onnx = [
+    "onnxruntime-gpu>=1.32.0",
+]
+
 [tool.pyright]
 # The scripts add app/ to sys.path at run time; this lets the editor resolve the same imports.
 extraPaths = ["app"]

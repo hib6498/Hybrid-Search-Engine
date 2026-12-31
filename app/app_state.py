@@ -30,8 +30,11 @@ from config.config import (
     STAGE_TIMING,
     SEARCH_THREADS,
     FAISS_NUM_THREADS,
+    ENCODER_BACKEND,
+    ENCODER_ONNX_FILE,
 )
 from lib.batch_encoder import BatchedEncoder
+from lib.encoder import OnnxEncoder, load_encoder
 from lib.faiss_index import INDEX_FILES, set_search_params
 from lib.redis import CacheLayer
 from lib.redis_timing import TimedConnectionPool, TimedRedis
@@ -72,7 +75,7 @@ class AppState:
     df: pd.DataFrame = None
     bm25: bm25s.BM25 = None
     faiss_index: faiss.Index = None
-    model: SentenceTransformer = None
+    model: SentenceTransformer | OnnxEncoder = None
     encoder: BatchedEncoder | None = None
     cache: CacheLayer | None = None
     search_pool: ThreadPoolExecutor | None = None
@@ -112,7 +115,10 @@ class AppState:
         )
         set_search_params(self.faiss_index, FAISS_EF_SEARCH, FAISS_NPROBE)
         self.model = self._load_step(
-            f"SBERT model ({SBERT_MODEL})", self._load_model
+            f"SBERT model ({SBERT_MODEL})",
+            lambda: load_encoder(
+                SBERT_MODEL, ENCODER_BACKEND, DEVICE, USE_FP16, ENCODER_ONNX_FILE
+            ),
         )
         self._load_step("encoder warm-up", self._warmup)
         self.encoder = BatchedEncoder(
@@ -143,26 +149,6 @@ class AppState:
         if self.search_pool is not None:
             self.search_pool.shutdown(wait=False)
         self.clear()
-
-    def _load_model(self) -> SentenceTransformer:
-        device = DEVICE
-        if device == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        if device.startswith("cuda") and not torch.cuda.is_available():
-            raise RuntimeError(
-                "DEVICE=cuda but torch.cuda.is_available() is False — "
-                "check your CUDA build of torch, or set DEVICE=cpu in .env"
-            )
-        model = SentenceTransformer(SBERT_MODEL, device=device)
-        fp16 = False
-        if USE_FP16:
-            if device.startswith("cuda"):
-                model.half()
-                fp16 = True
-            else:
-                log.warning("USE_FP16 ignored: fp16 only applies when DEVICE=cuda")
-        log.info(f"Encoder device={device} fp16={fp16}")
-        return model
 
     def _warmup(self):
         """Run a few encodes at startup so CUDA init / kernel selection and

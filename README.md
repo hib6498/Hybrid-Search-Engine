@@ -101,6 +101,7 @@ app/
   lib/redis.py       two-tier cache, stampede lock, circuit breaker
   lib/search_index.py  FAISS and BM25S search, batched SBERT encoding
   lib/faiss_index.py  index types: build and search settings
+  lib/encoder.py      query encoder on PyTorch or ONNX Runtime
   lib/batch_encoder.py  micro-batched query embeddings + query-vector cache
   lib/micro_batcher.py  generic async micro-batcher
   lib/stage_timer.py    per-stage timings and the request-timing middleware
@@ -121,6 +122,7 @@ scripts/
   bench_inference.py encoder / search micro-benchmarks
   bench_batcher.py   micro-batcher benchmark
   bench_index.py     recall and speed of each FAISS index type
+  bench_encoder.py   PyTorch vs ONNX encoder speed and agreement
 ```
 
 ---
@@ -305,6 +307,14 @@ Compares the `flat`, `flat_ip`, `hnsw` and `ivf` indexes on recall@5 against exa
 ```bash
 uv run python scripts/bench_index.py
 uv run python scripts/compare_configs.py --group index
+```
+
+### `bench_encoder.py`
+Compares the PyTorch encoder, as configured in `.env`, with ONNX Runtime: time per batch, recall@5 against PyTorch, and how often a semantic-cache decision changes. ONNX Runtime is an optional dependency. Select it with `ENCODER_BACKEND=onnx` (`USE_FP16` does not apply; the O4 file is already fp16), and clear the cache after switching.
+```bash
+uv sync --locked --extra onnx
+uv run --extra onnx python scripts/bench_encoder.py
+uv run --extra onnx python scripts/compare_configs.py --group encoder
 ```
 
 ### `throughput.py`

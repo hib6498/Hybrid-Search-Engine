@@ -41,6 +41,9 @@ SEMANTIC_THRESHOLD = 0.92
 # --- Inference settings (all overridable from .env) ---------------------
 DEVICE = _env_str("DEVICE", "cpu")  # cpu | cuda | auto
 USE_FP16 = _env_bool("USE_FP16", False)  # only meaningful when DEVICE=cuda
+ENCODER_BACKEND = _env_str("ENCODER_BACKEND", "torch")  # torch | onnx
+# File in the model's onnx/ folder. Empty picks one for the device.
+ENCODER_ONNX_FILE = _env_str("ENCODER_ONNX_FILE", "")
 BATCH_MAX_SIZE = _env_int("BATCH_MAX_SIZE", 32)
 BATCH_MAX_WAIT_MS = _env_float("BATCH_MAX_WAIT_MS", 2.0)
 
