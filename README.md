@@ -197,10 +197,10 @@ Flushes all exact and semantic cached queries.
 ## Concurrency & Caching Notes
 
 - **Stampede guard** — on a cache miss, one request per key takes `SET lock:<key> <token> NX PX 10000` and runs the search; the others poll the exact cache with exponential backoff + jitter instead of hitting FAISS/BM25. The lock is released with a compare-and-delete Lua script. Redis errors or a wait timeout fall back to computing locally. Responses that waited report `cache_type: "coalesced"`.
-- **Event loop stays free** — FAISS and BM25 calls run via `asyncio.to_thread`; hybrid mode runs both retrievers concurrently. Query embedding goes through a micro-batcher: concurrent requests are grouped into one model call on a single dedicated thread, so a burst is encoded together and the model is never used from two threads at once (HF tokenizers are not thread-safe). The query is embedded once per request and reused by the semantic cache and FAISS.
+- **Event loop stays free** — FAISS and BM25 calls run on a dedicated thread pool; hybrid mode runs both retrievers concurrently. Query embedding goes through a micro-batcher: concurrent requests are grouped into one model call on a single dedicated thread, so a burst is encoded together and the model is never used from two threads at once (HF tokenizers are not thread-safe). The query is embedded once per request and reused by the semantic cache and FAISS.
 - **Semantic cache** — entries expire with `CACHE_TTL`, are keyed per (query, mode, top_k), and are only matched against entries with the same mode and top_k. The index is `semantic_cache_v2`; the legacy `semantic_cache` index and its documents are dropped on startup.
 - **Redis resilience** — bounded connection pool, 0.5s socket timeout, and a per-worker circuit breaker (5 failures -> skip Redis for 5s). `/health` and `DELETE /cache` use `SCAN`/`UNLINK`, never `KEYS`; `/health` memoises the key count for 10s.
-- **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 4 in the Dockerfile). Torch/FAISS threads per worker default to `cpu_count // workers`; override with `TORCH_NUM_THREADS`. `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
+- **Process layout** — worker count comes from `WEB_CONCURRENCY` (default 4 in the Dockerfile). Torch threads per worker default to `cpu_count // workers` (override with `TORCH_NUM_THREADS`), and each FAISS search uses 1 thread (`FAISS_NUM_THREADS`). `--limit-concurrency 256` makes an overloaded worker return 503 instead of queueing forever.
 - **Search threads** — `SEARCH_THREADS` sizes the pool that runs FAISS and BM25; `FAISS_NUM_THREADS` sets the OpenMP threads each FAISS search may use. `scripts/compare_configs.py` measures these against worker and Torch thread counts.
 - **Redis round trips** — `REDIS_PIPELINE=true` sends the lock with the cache re-read, and the result write with the lock release, as one round trip each. The `redis.<COMMAND>` timings do not include pipelined commands.
 - **Semantic cache index** — `SEMANTIC_INDEX_ALGO=hnsw` keeps lookups from slowing as the cache fills, at the risk of missing some hits.
@@ -211,7 +211,44 @@ Flushes all exact and semantic cached queries.
 
 ## Performance
 
-Measured on one laptop (RTX 4050 Laptop GPU with 6 GB, 12 logical cores, 15 GB RAM) with 45,000 questions, `all-MiniLM-L6-v2`, one uvicorn worker, GPU fp16 inference and Redis in Docker. The load generator ran on the same machine as the server, so compare rows within a table rather than across machines. Each result says how it was measured.
+Measured on one laptop (RTX 4050 Laptop GPU with 6 GB, 12 logical cores, 15 GB RAM) with 45,000 questions, `all-MiniLM-L6-v2`, GPU fp16 inference and Redis in Docker. The load generator ran on the same machine as the server, so compare rows within a table rather than across machines. Each result says how it was measured.
+
+### Throughput at fixed concurrency
+
+Each connection sends its next request as soon as the previous answer arrives (`sweep.py`, 45 seconds per level, a fresh server per run, 0 failures). "Cold" sends only unseen queries. "Mixed" is a skewed mix on a warmed cache, where about 9 in 10 requests are cache hits.
+
+Current defaults with 4 workers (`WEB_CONCURRENCY=4`, `TORCH_NUM_THREADS=1`), median of 4 runs:
+
+| Connections | Cold req/s | Cold p99 | Mixed req/s | Mixed p99 |
+|---|---|---|---|---|
+| 8 | 249 | 70 ms | 2,205 | 46 ms |
+| 32 | 463 | 120 ms | 3,720 | 73 ms |
+| 64 | 507 | 250 ms | 4,560 | 100 ms |
+
+The starting point, 1 worker with FAISS choosing its own thread count, median of 2 runs from an earlier session:
+
+| Connections | Cold req/s | Cold p99 | Mixed req/s | Mixed p99 |
+|---|---|---|---|---|
+| 8 | 79 | 140 ms | 749 | 140 ms |
+| 32 | 125 | 400 ms | 1,176 | 365 ms |
+| 64 | 169 | 645 ms | 1,117 | 605 ms |
+
+Most of the difference comes from two settings. With 1 worker, limiting each FAISS search to 1 OpenMP thread (now the default) raised cold throughput by 54 to 79% and mixed by 67 to 96%, because searches running side by side no longer oversubscribe the cores. Adding workers gave most of the rest.
+
+### Faster in isolation, not under load
+
+These are available as settings but off by default. Load figures are cold queries with 4 workers.
+
+| Option | On its own | Under load |
+|---|---|---|
+| `FAISS_INDEX=hnsw` | about 14x faster per search, recall@5 0.998 | 357 vs 460 req/s at 32 connections, 477 vs 507 at 64 |
+| `ENCODER_BACKEND=onnx` (O4) | 37 to 45% less time per batch of 4 to 8, recall@5 0.999 | 313 vs 461 req/s at 32 connections, 353 vs 504 at 64 |
+| `SEMANTIC_INDEX_ALGO=hnsw` | not measured | 6 to 16% fewer req/s |
+| `REDIS_PIPELINE=true` | two fewer round trips per miss | 2 to 4% more req/s; no clear effect on mixed |
+
+The cause of the HNSW and ONNX slowdowns under load is not known. `FAISS_INDEX=ivf` needed `nprobe=64` to reach 0.98 recall@5 and was not load-tested at that setting.
+
+The tables below are earlier measurements, taken with one uvicorn worker.
 
 ### Encoder and search, in isolation
 
@@ -254,12 +291,12 @@ These were tried and are not in the code. Except where noted they are single run
 
 - **Batched FAISS search.** About 5x cheaper per query in isolation (3.4 ms to about 0.7 ms in batches of four or more), but it made the app's p95 worse: 230 to 540 ms on GPU and 200 to 640 ms on CPU in the cold-miss test.
 - **Searching inline on the event loop** instead of in worker threads. Median latency roughly doubled (150 to 300 ms), because the work of a burst ran one request after another and held up Redis replies.
-- **Python's thread switch interval and OpenMP thread count.** The differences were 5 to 16% between single runs, within the roughly 18% spread seen between identical configurations before runs were repeated, so no effect is claimed.
+- **Python's thread switch interval.** The differences were 5 to 16% between single runs, within the roughly 18% spread seen between identical configurations before runs were repeated, so no effect is claimed.
 - **The GPU at light load.** With 20 users the GPU run was not faster than the CPU run (median 180 vs 150 ms, single runs). The GPU's advantage is batched encoding throughput, shown in the first table.
 
 ### Limits of these numbers
 
-One machine, with the client on the same host and a single server worker. The cold-miss table was measured under bursty arrivals; the Locust scripts now stagger users by default, so a re-run will not be directly comparable. There are no multi-worker or fixed-concurrency throughput results in this section yet.
+One machine, with the client on the same host, so the load generator competes with the server for the CPU. Mixed throughput was still rising at 64 connections. The cold-miss table was measured under bursty arrivals; the Locust scripts now stagger users by default, so a re-run will not be directly comparable.
 
 ### Reproduce
 
@@ -268,7 +305,11 @@ uv run python scripts/bench_inference.py --label torch-gpu-fp16 --device cuda --
 uv run python scripts/ab_runs.py --a KEYWORD_SEMANTIC_CACHE=true --b KEYWORD_SEMANTIC_CACHE=false --repeats 3
 uv run locust -f scripts/throughput.py SteadyUser --host http://localhost:8000 --headless -u 20 -r 5 -t 120s
 uv run python scripts/sweep.py --scenario cold --concurrency 1 2 4 8 16 32 64
+uv run python scripts/compare_configs.py --group request --scenario cold --repeats 4
+uv run python scripts/compare_configs.py --group request --scenario mixed --repeats 4
 ```
+
+In the last two, the `request-base` rows are the current defaults with 4 workers.
 
 ---
 
